@@ -30,6 +30,7 @@
 
 #include "db_parameters.h"
 #include "db_rtcm.h"
+#include "db_rtcm_bundle.h"
 
 #define TAG "DB_RTCM_UART"
 
@@ -44,6 +45,8 @@ static uint32_t s_blocks_written = 0;
 static uint32_t s_bytes_written = 0;
 static uint32_t s_blocks_dropped = 0;
 static int64_t s_last_stats_us = 0;
+static uint32_t s_frames_written, s_frames_invalid;
+static int64_t s_last_frame_us, s_max_frame_gap_us;
 
 /**
  * Checks if a GPIO can be used as RTK GPS output TX pin.
@@ -154,9 +157,43 @@ static void db_rtcm_uart_log_stats(void) {
     }
     s_last_stats_us = now;
     ESP_LOGI(TAG, "RTK GPS output: %lu blocks, %lu bytes written, %lu blocks dropped (UART full), "
-                  "%lu fragments discarded (incomplete), %lu invalid", (unsigned long) s_blocks_written,
+                  "%lu fragments discarded (incomplete), %lu invalid; v2 frames=%lu rejected=%lu max_gap_ms=%lld", (unsigned long) s_blocks_written,
              (unsigned long) s_bytes_written, (unsigned long) s_blocks_dropped,
-             (unsigned long) s_reassembler.fragments_discarded, (unsigned long) s_reassembler.invalid);
+             (unsigned long) s_reassembler.fragments_discarded, (unsigned long) s_reassembler.invalid,
+             (unsigned long) s_frames_written, (unsigned long) s_frames_invalid, (long long) (s_max_frame_gap_us / 1000));
+}
+
+/** Copy one block only when the UART has room for all its bytes; the control task is the sole writer. */
+static bool db_rtcm_uart_write_block(const uint8_t *block, size_t length) {
+    if (!s_active || block == NULL || length == 0 || length > DB_RTCM3_MAX_FRAME_LEN) return false;
+    size_t free_space = 0;
+    if (uart_get_tx_buffer_free_size(DB_RTCM_UART_NUM, &free_space) != ESP_OK || free_space < length) {
+        s_blocks_dropped++;
+        return false;
+    }
+    if (uart_write_bytes(DB_RTCM_UART_NUM, block, length) != (int) length) {
+        s_blocks_dropped++;
+        return false;
+    }
+    s_blocks_written++;
+    s_bytes_written += (uint32_t) length;
+    return true;
+}
+
+/** Validate a whole v2 correction and enqueue all bytes together; failed frames never reach the receiver. */
+bool db_rtcm_uart_write_frame(const uint8_t *frame, size_t length) {
+    bool written = false;
+    if (!db_rtcm3_frame_valid(frame, length)) {
+        s_frames_invalid++;
+    } else if (db_rtcm_uart_write_block(frame, length)) {
+        const int64_t now = esp_timer_get_time();
+        if (s_last_frame_us != 0 && now - s_last_frame_us > s_max_frame_gap_us) s_max_frame_gap_us = now - s_last_frame_us;
+        s_last_frame_us = now;
+        s_frames_written++;
+        written = true;
+    }
+    db_rtcm_uart_log_stats();
+    return written;
 }
 
 /**
@@ -176,19 +213,7 @@ void db_rtcm_uart_handle_gps_rtcm_data(uint8_t flags, const uint8_t *data, uint8
     const uint8_t *block = NULL;
     const uint16_t block_length = db_rtcm_mav_reassembler_add(&s_reassembler, flags, data, length, &block);
     if (block_length > 0) {
-        size_t free_space = 0;
-        if (uart_get_tx_buffer_free_size(DB_RTCM_UART_NUM, &free_space) == ESP_OK && free_space >= block_length) {
-            // There is room in the ring buffer, so this copies and returns without waiting for the UART.
-            const int written = uart_write_bytes(DB_RTCM_UART_NUM, block, block_length);
-            if (written == (int) block_length) {
-                s_blocks_written++;
-                s_bytes_written += block_length;
-            } else {
-                s_blocks_dropped++;
-            }
-        } else {
-            s_blocks_dropped++;
-        }
+        db_rtcm_uart_write_block(block, block_length);
     }
     db_rtcm_uart_log_stats();
 }

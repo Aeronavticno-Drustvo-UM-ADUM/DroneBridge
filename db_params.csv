@@ -26,6 +26,7 @@ radio_dis_onarm,data,u8,0
 udp_client_port,data,u16,0
 rep_rssi_dbm,data,u8,1
 espnow_air2air,data,u8,0
+espnow_v2,data,u8,0
 rtcm_en,data,u8,0
 rtcm_gpio_tx,data,u8,16
 rtcm_baud,data,i32,115200

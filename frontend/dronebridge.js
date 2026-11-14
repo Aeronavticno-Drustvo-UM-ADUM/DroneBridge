@@ -91,6 +91,7 @@ function change_espnow_air2air_visibility() {
 	const esp32_mode = document.getElementById("esp32_mode");
 	const telemetry_protocol = document.getElementById("proto");
 	espnow_air2air_div.style.display = esp32_mode.value === "4" && telemetry_protocol.value === "4" ? "block" : "none";
+	document.getElementById("espnow_v2_div").style.display = ["4", "5"].includes(esp32_mode.value) ? "block" : "none";
 }
 
 function change_msp_ltm_visibility(){

@@ -26,6 +26,8 @@
 #include <freertos/timers.h>
 #include <string.h>
 #include <esp_crc.h>
+#include <esp_timer.h>
+#include <stdatomic.h>
 #include <mbedtls/gcm.h>
 #include <mbedtls/md.h>
 #include <mbedtls/pkcs5.h>
@@ -45,14 +47,65 @@ QueueHandle_t db_espnow_send_queue;    // Queue that contains data to be sent vi
 QueueHandle_t db_uart_write_queue;    // Queue that contains data to be written to UART (filled by ESP-NOW task)
 static db_esp_now_clients_list_t *db_esp_now_clients_list; // Local list of known ESP-NOW peers with the last RSSI value and noise floor and sequence number
 
-// packet that is filled with payload and sent. Updates the sequ. number with every send.
-static db_esp_now_packet_t db_esp_now_packet_global = {
-        .db_esp_now_packet_header.seq_num = 0,
-        .db_esp_now_packet_header.packet_type = DB_ESP_NOW_PACKET_TYPE_DATA
-};   // make static so it gets instanced only once
-
+// Owned by the ESP-NOW task; large wire/scratch buffers are never placed on the callback stack.
+static uint32_t s_sequence;
+static bool s_v2;
+static uint8_t s_wire[DB_ESPNOW_V2_MAX];
+static uint8_t s_plain[DB_ESPNOW_V2_PAYLOAD_MAX + 2U];
+static atomic_bool s_send_complete;
+static atomic_uint_least32_t s_tx_failed, s_rx_rejected, s_rx_queue_dropped, s_rtcm_queued, s_rtcm_dropped;
+static uint32_t s_rtcm_submitted, s_rtcm_received;
+static uint32_t s_peer_sequence[DB_ESPNOW_MAX_BROADCAST_PEERS];
+static bool s_peer_seen[DB_ESPNOW_MAX_BROADCAST_PEERS];
+static uint16_t s_tx_max, s_rx_max;
+static int64_t s_stats_us;
 mbedtls_gcm_context aes;
-static uint8_t const db_esp_now_packet_header_len = sizeof(db_esp_now_packet_header_t);
+
+_Static_assert(DB_ESPNOW_V2_MAX <= ESP_NOW_MAX_DATA_LEN_V2, "SDK must support large ESP-NOW v2 packets");
+
+/** Return the transport selected at initialization; changing the saved setting requires a reboot. */
+bool db_espnow_v2_enabled(void) { return s_v2; }
+
+/** Return the current envelope's payload capacity, excluding authentication and length fields. */
+size_t db_espnow_payload_max(void) {
+    return s_v2 ? DB_ESPNOW_V2_PAYLOAD_MAX : DB_ESPNOW_LEGACY_PAYLOAD_MAX;
+}
+
+/** Queue a whole correction without waiting behind a full queue or allocating unbounded memory. */
+bool db_espnow_queue_rtcm(const uint8_t *bundle, size_t length) {
+    if (!s_v2 || DB_PARAM_RADIO_MODE != DB_WIFI_MODE_ESPNOW_GND || bundle == NULL || length == 0 ||
+        length > DB_ESPNOW_V2_PAYLOAD_MAX || db_espnow_send_queue == NULL) {
+        atomic_fetch_add(&s_rtcm_dropped, 1);
+        return false;
+    }
+    db_espnow_queue_event_t event = {.data_len = (uint16_t) length, .packet_type = DB_ESP_NOW_PACKET_TYPE_RTCM};
+    event.data = malloc(length);
+    if (event.data == NULL) {
+        atomic_fetch_add(&s_rtcm_dropped, 1);
+        return false;
+    }
+    memcpy(event.data, bundle, length);
+    if (xQueueSend(db_espnow_send_queue, &event, 0) != pdTRUE) {
+        free(event.data);
+        atomic_fetch_add(&s_rtcm_dropped, 1);
+        return false;
+    }
+    atomic_fetch_add(&s_rtcm_queued, 1);
+    return true;
+}
+
+/** Report cumulative local transport counters; successful submissions do not prove remote delivery. */
+static void db_espnow_log_stats(void) {
+    const int64_t now = esp_timer_get_time();
+    if (now - s_stats_us < 10000000) return;
+    s_stats_us = now;
+    ESP_LOGI(TAG, "transport v%u: RTCM queued=%lu submitted=%lu tx_dropped=%lu received=%lu; "
+                  "tx_failed=%lu rx_rejected=%lu rx_queue_dropped=%lu max_tx=%u max_rx=%u bytes",
+             s_v2 ? 2U : 1U, (unsigned long) atomic_load(&s_rtcm_queued), (unsigned long) s_rtcm_submitted,
+             (unsigned long) atomic_load(&s_rtcm_dropped), (unsigned long) s_rtcm_received,
+             (unsigned long) atomic_load(&s_tx_failed), (unsigned long) atomic_load(&s_rx_rejected),
+             (unsigned long) atomic_load(&s_rx_queue_dropped), s_tx_max, s_rx_max);
+}
 
 /**
  * Returns whether the local radio role is configured to accept a packet origin.
@@ -132,101 +185,23 @@ void generate_pkcs5_key(const char* password, unsigned char* key, size_t keylen)
     mbedtls_md_free(&mdctx);
 }
 
-/**
- * Encrypts and authenticates a DroneBridge for ESP32 ESP-NOW packet with its payload using AES-GCM 256
- * Beware we are using the same key for both communication directions.
- * Calls mbedtls_gcm_crypt_and_tag()
- *
- * @param db_esp_now_packet Packet containing payload data and header info. AES IV & TAG will be filled
- * @param encrypt_payload_len Length of the to be encrypted data (db_esp_now_packet_protected_data)
- * @return 0 on success, -1 in case of unknown error of mbedtls_gcm_crypt_and_tag or return value of mbedtls_gcm_crypt_and_tag
- * payload is encrypted and part of the db_esp_now_packet
- */
-int db_encrypt_payload(db_esp_now_packet_t* db_esp_now_packet, uint8_t encrypt_payload_len) {
-    // Generate random IV - This is risky since (password+IV) shall never be reused!
-    // Counter would secure for a single session but super unsecure with multiple sessions where the password is not changed
-    esp_fill_random(db_esp_now_packet->db_esp_now_packet_header.aes_iv, DB_ESPNOW_AES_IV_LEN);
-    int ret = mbedtls_gcm_crypt_and_tag(
-            &aes,
-            MBEDTLS_GCM_ENCRYPT,
-            encrypt_payload_len,
-            db_esp_now_packet->db_esp_now_packet_header.aes_iv, DB_ESPNOW_AES_IV_LEN,
-            (uint8_t*) &db_esp_now_packet->db_esp_now_packet_header, db_esp_now_packet_header_len,
-            (uint8_t*) &db_esp_now_packet->db_esp_now_packet_protected_data,
-            (uint8_t*) &db_esp_now_packet->db_esp_now_packet_protected_data,
-            DB_ESPNOW_AES_TAG_LEN, db_esp_now_packet->tag
-    );
-
-    if (ret == 0) {
-        return 0;
-    } else {
-        if (ret == MBEDTLS_ERR_GCM_BAD_INPUT) {
-            ESP_LOGW(TAG, "mbedtls_gcm_crypt_and_tag returned MBEDTLS_ERR_GCM_BAD_INPUT");
-        } else {
-            ESP_LOGW(TAG, "mbedtls_gcm_crypt_and_tag returned unknown error");
-        }
-        return -1;
-    }
-}
-
-/**
- * Decrypt the DroneBridge ESP-NOW packet payload and authenticate its content using AES-GCM 256
- *
- * @param db_esp_now_packet db_esp_now_packet_protected_data_t structure wth the data de decrypt inside
- * @param decrypt_out_buffer Pointer to the out buffer for the decrypted data
- * @param len_encrypted_data length of the buffer (db_esp_now_packet_protected_data)
- * @return returns result of mbedtls_gcm_auth_decrypt e.g. 0 on success and valid data
- */
-int db_decrypt_payload(db_esp_now_packet_t* db_esp_now_packet, uint8_t* decrypt_out_buffer,
-                       uint8_t len_encrypted_data) {
-    int ret_decrypt = mbedtls_gcm_auth_decrypt(
-            &aes,
-            len_encrypted_data,
-            db_esp_now_packet->db_esp_now_packet_header.aes_iv, DB_ESPNOW_AES_IV_LEN,
-            (uint8_t*) &db_esp_now_packet->db_esp_now_packet_header, db_esp_now_packet_header_len,
-            db_esp_now_packet->tag, DB_ESPNOW_AES_TAG_LEN,
-            (uint8_t*) &db_esp_now_packet->db_esp_now_packet_protected_data,
-            decrypt_out_buffer
-    );
-    switch (ret_decrypt) {
-        case 0:
-            // Successfully decrypted and authenticated
-            break;
-        case MBEDTLS_ERR_GCM_AUTH_FAILED:
-            ESP_LOGW(TAG, "MBEDTLS_ERR_GCM_AUTH_FAILED: Authenticated decryption failed."); break;
-        case MBEDTLS_ERR_GCM_BAD_INPUT:
-            ESP_LOGW(TAG, "MBEDTLS_ERR_GCM_BAD_INPUT: Bad input parameters to function."); break;
-        default:
-            ESP_LOGW(TAG, "Unknown mbedtls_gcm_auth_decrypt error %i", ret_decrypt); break;
-    }
-    return ret_decrypt;
-}
-
-
-/**
- * Encrypts, authenticates and sends packet via ESP-NOW
- * @param db_esp_now_packet Packet to send
- * @param payload_length Value of payload_length_decrypted of db_esp_now_packet - saves us from creating a var inside the function
- * @return false if no packet was sent, true if packet was sent (actual sending will be confirmed by the send-callback)
- */
-bool db_espnow_encrypt_auth_send(db_esp_now_packet_t *db_esp_now_packet, const uint8_t payload_length) {
-    static int ret;
-    static esp_err_t err;
-    // after encryption the payload_length_decrypted will be unreadable -> keep a copy (payload_length) for sending the packet
-    // const uint8_t payload_length = db_esp_now_packet->db_esp_now_packet_protected_data.payload_length_decrypted;
-    ret = db_encrypt_payload(db_esp_now_packet, db_esp_now_packet->db_esp_now_packet_protected_data.payload_length_decrypted + 1);
-    if (ret == 0) {
-        err = esp_now_send(BROADCAST_MAC, (const uint8_t *) db_esp_now_packet, (db_esp_now_packet_header_len + DB_ESPNOW_AES_TAG_LEN + payload_length + 1));
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "Error (%s) sending ESP-NOW data - size %i !", esp_err_to_name(err), (db_esp_now_packet_header_len + DB_ESPNOW_AES_TAG_LEN + payload_length + 1));
-            return false;
-        } else {
-            return true;
-        }
-    } else {
-        ESP_LOGE(TAG, "db_encrypt_payload returned error code: %i, not sending packet", ret);
+/** Encrypt and submit one queued message using the boot-selected envelope. Called only by the radio task. */
+static bool db_espnow_send_event(const db_espnow_queue_event_t *event) {
+    uint8_t iv[DB_ESPNOW_AES_IV_LEN];
+    esp_fill_random(iv, sizeof(iv));
+    const uint8_t origin = DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND ? DB_ESPNOW_ORIGIN_GND : DB_ESPNOW_ORIGIN_AIR;
+    const size_t length = db_espnow_wire_encode(&aes, s_v2 ? DB_ESPNOW_WIRE_V2 : DB_ESPNOW_WIRE_LEGACY,
+                                               origin, (uint8_t) event->packet_type, s_sequence, iv,
+                                               event->data, event->data_len, s_wire, sizeof(s_wire));
+    if (length == 0 || esp_now_send(BROADCAST_MAC, s_wire, length) != ESP_OK) {
+        atomic_fetch_add(&s_tx_failed, 1);
+        if (event->packet_type == DB_ESP_NOW_PACKET_TYPE_RTCM) atomic_fetch_add(&s_rtcm_dropped, 1);
         return false;
     }
+    s_sequence++;
+    if (length > s_tx_max) s_tx_max = (uint16_t) length;
+    if (event->packet_type == DB_ESP_NOW_PACKET_TYPE_RTCM) s_rtcm_submitted++;
+    return true;
 }
 
 /**
@@ -236,41 +211,11 @@ bool db_espnow_encrypt_auth_send(db_esp_now_packet_t *db_esp_now_packet, const u
  * @return false if no packet was sent, true if packet was sent (actual sending will be confirmed by the send-callback)
  */
 bool db_read_uart_queue_and_send() {
-    static db_espnow_queue_event_t evt;
-    // Receive data from Queue that was put there by other tasks to be sent via ESP-NOW
-    if (db_espnow_send_queue != NULL && xQueueReceive(db_espnow_send_queue, &evt, 0) == pdTRUE) {
-        db_esp_now_packet_global.db_esp_now_packet_header.packet_type = evt.packet_type;
-        if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND) {
-            db_esp_now_packet_global.db_esp_now_packet_header.origin = DB_ESPNOW_ORIGIN_GND;
-        } else {
-            db_esp_now_packet_global.db_esp_now_packet_header.origin = DB_ESPNOW_ORIGIN_AIR;
-        }
-        // Create an DroneBridge for ESP32 ESP-NOW packet
-        db_esp_now_packet_global.db_esp_now_packet_protected_data.payload_length_decrypted = evt.data_len;
-        // ToDo: Potential to optimize: esp_now_send() does not need an instance of buffer after sending, however using evt.data as pointer resulted in errors
-        memcpy(db_esp_now_packet_global.db_esp_now_packet_protected_data.payload, evt.data, evt.data_len);
-        free(evt.data);
-        // Encrypt, authenticate and send packet
-        if(db_espnow_encrypt_auth_send(&db_esp_now_packet_global, evt.data_len)) {
-            // update sequence number for next packet
-            if (db_esp_now_packet_global.db_esp_now_packet_header.seq_num < UINT32_MAX) {
-                db_esp_now_packet_global.db_esp_now_packet_header.seq_num++;    // packet is static so just increase number once we sent it
-            } else {
-                db_esp_now_packet_global.db_esp_now_packet_header.seq_num = 0;  // catch overflow in case someone got crazy
-            }
-            return true;
-        } else {
-            return false;
-        }
-    } else {
-        if (db_espnow_send_queue == NULL) {
-            ESP_LOGE(TAG, "db_espnow_send_queue is NULL!");
-        } else {
-            // nothing to do - Queue is empty
-        }
-
-    }
-    return false;
+    db_espnow_queue_event_t event;
+    if (db_espnow_send_queue == NULL || xQueueReceive(db_espnow_send_queue, &event, 0) != pdTRUE) return false;
+    const bool sent = db_espnow_send_event(&event);
+    free(event.data);
+    return sent;
 }
 
 /**
@@ -317,146 +262,99 @@ int16_t update_peer_list(db_esp_now_clients_list_t *esp_now_clients, uint8_t bro
  * @param noise_floor Noise floor in dBm measured while receiving this packet
  */
 void db_espnow_process_rcv_data(uint8_t *data, uint16_t data_len, uint8_t *src_addr, int8_t rssi, int8_t noise_floor) {
-    const uint16_t minimum_packet_length = db_esp_now_packet_header_len + DB_ESPNOW_AES_TAG_LEN + 1U;
-    if (data == NULL || src_addr == NULL || data_len < minimum_packet_length) {
-        ESP_LOGW(TAG, "Ignoring malformed ESP-NOW packet of length %u", data_len);
+    db_espnow_wire_info_t info;
+    if (src_addr == NULL || !db_espnow_wire_decode(&aes, data, data_len, &info, s_plain, sizeof(s_plain)) ||
+        (info.format == DB_ESPNOW_WIRE_V2 && !s_v2) || !db_espnow_origin_is_allowed(info.origin)) {
+        atomic_fetch_add(&s_rx_rejected, 1);
         return;
     }
-    db_esp_now_packet_t *db_esp_now_packet = (db_esp_now_packet_t *) data;
-    const uint16_t protected_data_length = data_len - DB_ESPNOW_AES_TAG_LEN - db_esp_now_packet_header_len;
-    if (protected_data_length > DB_ESPNOW_PAYLOAD_MAXSIZE + 1U) {
-        ESP_LOGW(TAG, "Ignoring oversized ESP-NOW protected payload of length %u", protected_data_length);
-        return;
+    const uint8_t origin = info.origin;
+    const uint8_t *payload = s_plain + info.length_bytes;
+    if (data_len > s_rx_max) s_rx_max = data_len;
+
+    /* Check if we know that peer already */
+    if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND && origin == DB_ESPNOW_ORIGIN_AIR) {
+        db_esp_now_clients_list->gnd_noise_floor = noise_floor;
+        int16_t peer_index = update_peer_list(db_esp_now_clients_list, src_addr);
+        if (peer_index != -1) {
+            // Update the list with RSSI and packet loss only on the GND side.
+            db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index].gnd_rssi = rssi;
+            // Preserve the legacy telemetry layout while tracking the full 32-bit sequence locally.
+            db_esp_now_bpeer_info_t *peer = &db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index];
+            const uint32_t step = info.sequence - s_peer_sequence[peer_index];
+            if (s_peer_seen[peer_index] && step > 0 && step < 0x80000000U) {
+                const uint32_t missing = step - 1U;
+                const uint32_t room = UINT16_MAX - peer->gnd_rx_lost_packets;
+                peer->gnd_rx_lost_packets += (uint16_t) (missing > room ? room : missing);
+            } else if (s_peer_seen[peer_index] && step >= 0x80000000U) {
+                peer->gnd_rx_lost_packets = 0; // Sender restart or reordered packet; no invented loss burst.
+            }
+            if (!s_peer_seen[peer_index] || step != 0) s_peer_sequence[peer_index] = info.sequence;
+            s_peer_seen[peer_index] = true;
+            peer->last_seq_num = (uint16_t) info.sequence;
+        }
+    } else if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR && origin == DB_ESPNOW_ORIGIN_GND) {
+        // AIR link quality must describe the GND link, never a neighbouring AIR peer.
+        db_esp_signal_quality.air_rssi = rssi;
+        db_esp_signal_quality.air_noise_floor = noise_floor;
     }
-    const uint8_t len_payload = (uint8_t) protected_data_length;
-    uint8_t db_decrypted_data[len_payload];
 
-    /* Decrypt and authenticate packet - only then process its contents */
-    if (db_decrypt_payload(db_esp_now_packet, db_decrypted_data, len_payload) == 0) {
-        const uint8_t origin = db_esp_now_packet->db_esp_now_packet_header.origin;
-        if (!db_espnow_origin_is_allowed(origin)) {
-            ESP_LOGW(TAG, "Ignoring authenticated ESP-NOW packet with disallowed origin %u", origin);
+    /* Process packet depending on packet type */
+    if (info.type == DB_ESP_NOW_PACKET_TYPE_DATA || info.type == DB_ESP_NOW_PACKET_TYPE_RTCM) {
+        // Pass data to UART queue
+        db_espnow_uart_queue_event_t db_uart_evt = {0};
+        db_uart_evt.data_len = (uint16_t) info.payload_length;
+        db_uart_evt.packet_type = info.type;
+        db_uart_evt.data = malloc(db_uart_evt.data_len);
+        if (db_uart_evt.data == NULL) {
+            atomic_fetch_add(&s_rx_queue_dropped, 1);
             return;
         }
-        if (db_decrypted_data[0] != len_payload - 1U) {
-            ESP_LOGW(TAG, "Ignoring ESP-NOW packet with inconsistent decrypted payload length");
-            return;
-        }
-
-        /* Check if we know that peer already */
-        if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND && origin == DB_ESPNOW_ORIGIN_AIR) {
-            db_esp_now_clients_list->gnd_noise_floor = noise_floor;
-            int16_t peer_index = update_peer_list(db_esp_now_clients_list, src_addr);
-            if (peer_index != -1) {
-                // Update the list with RSSI and packet loss only on the GND side.
-                db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index].gnd_rssi = rssi;
-            // check packet sequence number
-                if (db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index].last_seq_num < db_esp_now_packet->db_esp_now_packet_header.seq_num) {
-                // Count the lost packets per peer since the last received packet
-                    db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index].gnd_rx_lost_packets +=
-                        (db_esp_now_packet->db_esp_now_packet_header.seq_num -
-                        db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index].last_seq_num - 1);
-                } else {
-                    ESP_LOGW(TAG, "Sequence number lower than expected. Sender did reset or packet may be part of a replay attack.");
-                // accept packet anyway for now to make for a more robust link
-                    db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index].gnd_rx_lost_packets = 0;
-                }
-
-                db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index].last_seq_num = db_esp_now_packet->db_esp_now_packet_header.seq_num;
-            }
-        } else if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR && origin == DB_ESPNOW_ORIGIN_GND) {
-            // AIR link quality must describe the GND link, never a neighbouring AIR peer.
-            db_esp_signal_quality.air_rssi = rssi;
-            db_esp_signal_quality.air_noise_floor = noise_floor;
-        }
-
-        /* Process packet depending on packet type */
-        if (db_esp_now_packet->db_esp_now_packet_header.packet_type == DB_ESP_NOW_PACKET_TYPE_DATA) {
-            // Pass data to UART queue
-            db_espnow_uart_queue_event_t db_uart_evt = {0};
-            db_uart_evt.data_len = db_decrypted_data[0];    // should be equal to len_payload-1 if everything worked out
-            db_uart_evt.data = malloc(db_uart_evt.data_len);
-            // For some reason it seems we cannot directly decrypt to db_espnow_uart_event_t -> Queues get set to NULL
-            memcpy(db_uart_evt.data, &db_decrypted_data[1], db_uart_evt.data_len);
-            memcpy(db_uart_evt.source_mac, src_addr, ESP_NOW_ETH_ALEN);
-            db_uart_evt.seq_num = db_esp_now_packet->db_esp_now_packet_header.seq_num;
-            db_uart_evt.origin = origin;
-            if (xQueueSend(db_uart_write_queue, &db_uart_evt, ESPNOW_MAXDELAY) != pdTRUE) {
-                ESP_LOGW(TAG, "Send to db_uart_write_queue failed");
-                free(db_uart_evt.data);
-            } else {
-                // all good
-            }
-        } else if (db_esp_now_packet->db_esp_now_packet_header.packet_type == DB_ESP_NOW_PACKET_TYPE_INTERNAL_TELEMETRY &&
-                   DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR && origin == DB_ESPNOW_ORIGIN_GND) {
-            /* This is only called on the AIR side since GND sends telemetry to AIR only */
-            if (db_decrypted_data[0] != sizeof(db_esp_now_clients_list_t)) {
-                ESP_LOGW(TAG, "Ignoring ESP-NOW internal telemetry with unexpected payload length");
-                return;
-            }
-            db_esp_now_clients_list_t *clients = (db_esp_now_clients_list_t*) &db_decrypted_data[1];
-            ESP_LOGD(TAG, "Received internal telemetry frame containing %i entries", clients->size);
-            for (int i = 0; i < clients->size; i++) {
-                if (memcmp(LOCAL_MAC_ADDRESS, clients->db_esp_now_bpeer_info[i].broadcast_peer_mac, ESP_NOW_ETH_ALEN) == 0) {
-                    // found us (this local ESP32 AIR unit) -> update internal telemetry buffer,
-                    // so it gets sent with next Mavlink RADIO STATUS in case MAVLink radio status is enabled
-                    db_esp_signal_quality.gnd_noise_floor = clients->gnd_noise_floor;
-                    db_esp_signal_quality.gnd_rssi = clients->db_esp_now_bpeer_info[i].gnd_rssi;
-                    db_esp_signal_quality.gnd_rx_packets_lost = clients->db_esp_now_bpeer_info[i].gnd_rx_lost_packets;
-                    break;
-                } else {
-                    // keep on looking for our MAC
-                }
-            }
+        memcpy(db_uart_evt.data, payload, db_uart_evt.data_len);
+        memcpy(db_uart_evt.source_mac, src_addr, ESP_NOW_ETH_ALEN);
+        db_uart_evt.seq_num = info.sequence;
+        db_uart_evt.origin = origin;
+        if (xQueueSend(db_uart_write_queue, &db_uart_evt, 0) != pdTRUE) {
+            atomic_fetch_add(&s_rx_queue_dropped, 1);
+            free(db_uart_evt.data);
         } else {
-            ESP_LOGW(TAG, "Received unknown DroneBridge for ESP32 ESP-NOW packet type");
+            if (info.type == DB_ESP_NOW_PACKET_TYPE_RTCM) s_rtcm_received++;
+        }
+    } else if (info.type == DB_ESP_NOW_PACKET_TYPE_INTERNAL_TELEMETRY &&
+               DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR && origin == DB_ESPNOW_ORIGIN_GND) {
+        /* This is only called on the AIR side since GND sends telemetry to AIR only */
+        if (info.payload_length != sizeof(db_esp_now_clients_list_t)) {
+            ESP_LOGW(TAG, "Ignoring ESP-NOW internal telemetry with unexpected payload length");
+            return;
+        }
+        const db_esp_now_clients_list_t *clients = (const db_esp_now_clients_list_t*) payload;
+        ESP_LOGD(TAG, "Received internal telemetry frame containing %i entries", clients->size);
+        if (clients->size > DB_ESPNOW_MAX_BROADCAST_PEERS) {
+            atomic_fetch_add(&s_rx_rejected, 1);
+            return;
+        }
+        for (int i = 0; i < clients->size; i++) {
+            if (memcmp(LOCAL_MAC_ADDRESS, clients->db_esp_now_bpeer_info[i].broadcast_peer_mac, ESP_NOW_ETH_ALEN) == 0) {
+                // found us (this local ESP32 AIR unit) -> update internal telemetry buffer,
+                // so it gets sent with next Mavlink RADIO STATUS in case MAVLink radio status is enabled
+                db_esp_signal_quality.gnd_noise_floor = clients->gnd_noise_floor;
+                db_esp_signal_quality.gnd_rssi = clients->db_esp_now_bpeer_info[i].gnd_rssi;
+                db_esp_signal_quality.gnd_rx_packets_lost = clients->db_esp_now_bpeer_info[i].gnd_rx_lost_packets;
+                break;
+            } else {
+                // keep on looking for our MAC
+            }
         }
     } else {
-        ESP_LOGE(TAG, "Failed to Decrypt & Authenticate. Ignoring");
-        return;
+        ESP_LOGW(TAG, "Received unknown DroneBridge for ESP32 ESP-NOW packet type");
     }
 }
 
-/**
- * ESP-NOW sending callback function is called in WiFi task.
- * Do not do lengthy operations from this task. Instead, post necessary data to a queue and handle it from the control
- * module task.
- * Note that too short interval between sending two ESP-NOW data may lead to disorder of sending callback function.
- * So, it is recommended that sending the next ESP-NOW data after the sending callback function of the previous sending
- * has returned.
- */
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
-static void db_espnow_send_callback(const esp_now_send_info_t *esp_now_send_info, esp_now_send_status_t status) {
-    if (status == ESP_NOW_SEND_FAIL) {
-        ESP_LOGE(TAG, "Failed to send ESP-NOW packet - MAC: %02xh:%02xh:%02xh:%02xh:%02xh:%02xh",
-                 esp_now_send_info->des_addr[0], esp_now_send_info->des_addr[1], esp_now_send_info->des_addr[2], esp_now_send_info->des_addr[3], esp_now_send_info->des_addr[4], esp_now_send_info->des_addr[5]);
-    }
-#else
+/** Record send completion without placing it behind RX traffic or blocking the high-priority Wi-Fi callback. */
 static void db_espnow_send_callback(const uint8_t *mac_addr, esp_now_send_status_t status) {
-    if (mac_addr == NULL) {
-        ESP_LOGE(TAG, "Send callback arg error");
-        return;
-    }
-
-    if (status == ESP_NOW_SEND_FAIL) {
-        ESP_LOGE(TAG, "Failed to send ESP-NOW packet - MAC: %02xh:%02xh:%02xh:%02xh:%02xh:%02xh",
-                 mac_addr[0], mac_addr[1], mac_addr[2], mac_addr[3], mac_addr[4], mac_addr[5]);
-    }
-#endif
-
-    db_espnow_event_t evt;
-    db_espnow_event_send_cb_t *send_cb = &evt.info.send_cb;
-
-    evt.id = DB_ESPNOW_SEND_CB;
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
-    memcpy(send_cb->mac_addr, esp_now_send_info->des_addr, ESP_NOW_ETH_ALEN);
-#else
-    memcpy(send_cb->mac_addr, mac_addr, ESP_NOW_ETH_ALEN);
-#endif
-    send_cb->status = status;
-    if (xQueueSend(db_espnow_send_recv_callback_queue, &evt, ESPNOW_MAXDELAY) != pdTRUE) {
-        ESP_LOGW(TAG, "Send to send queue fail");
-    }
+    (void) mac_addr;
+    if (status != ESP_NOW_SEND_SUCCESS) atomic_fetch_add(&s_tx_failed, 1);
+    atomic_store(&s_send_complete, true);
 }
 
 /**
@@ -467,16 +365,16 @@ static void db_espnow_send_callback(const uint8_t *mac_addr, esp_now_send_status
 static void db_espnow_receive_callback(const esp_now_recv_info_t *recv_info, const uint8_t *data, int len) {
     db_espnow_event_t evt;
     db_espnow_event_recv_cb_t *recv_cb = &evt.info.recv_cb;
-    const uint16_t minimum_packet_length = db_esp_now_packet_header_len + DB_ESPNOW_AES_TAG_LEN + 1U;
-
-    if (recv_info == NULL || data == NULL || len < minimum_packet_length) {
-        ESP_LOGE(TAG, "Receive callback arg error");
+    db_espnow_wire_info_t info;
+    if (recv_info == NULL || len <= 0 || !db_espnow_wire_inspect(data, (size_t) len, &info) ||
+        (info.format == DB_ESPNOW_WIRE_V2 && !s_v2)) {
+        atomic_fetch_add(&s_rx_rejected, 1);
         return;
     }
     uint8_t *src_addr = recv_info->src_addr;
     uint8_t *des_addr = recv_info->des_addr;
     if (src_addr == NULL || des_addr == NULL) {
-        ESP_LOGE(TAG, "Receive callback address error");
+        atomic_fetch_add(&s_rx_rejected, 1);
         return;
     }
 
@@ -486,7 +384,7 @@ static void db_espnow_receive_callback(const esp_now_recv_info_t *recv_info, con
     }
 
     // The header is authenticated later. This early rejection only avoids allocating and queueing known-disallowed traffic.
-    if (!db_espnow_origin_is_allowed(data[0])) {
+    if (!db_espnow_origin_is_allowed(info.origin)) {
         ESP_LOGD(TAG, "Receive ESP-NOW data with disallowed origin. Ignoring");
         return;
     }
@@ -495,11 +393,11 @@ static void db_espnow_receive_callback(const esp_now_recv_info_t *recv_info, con
     memcpy(recv_cb->mac_addr, src_addr, ESP_NOW_ETH_ALEN);
     recv_cb->data = malloc(len);
     if (recv_cb->data == NULL) {
-        ESP_LOGE(TAG, "Malloc receive data fail");
+        atomic_fetch_add(&s_rx_queue_dropped, 1);
         return;
     }
     memcpy(recv_cb->data, data, len);
-    recv_cb->data_len = len;
+    recv_cb->data_len = (uint16_t) len;
     recv_cb->rssi = recv_info->rx_ctrl == NULL ? -127 : recv_info->rx_ctrl->rssi;
     recv_cb->noise_floor = 0;
 #if defined(CONFIG_IDF_TARGET_ESP32) || defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32C2) || defined(CONFIG_IDF_TARGET_ESP32S2) || defined(CONFIG_IDF_TARGET_ESP32C6)
@@ -507,8 +405,8 @@ static void db_espnow_receive_callback(const esp_now_recv_info_t *recv_info, con
         recv_cb->noise_floor = recv_info->rx_ctrl->noise_floor;
     }
 #endif
-    if (db_espnow_send_recv_callback_queue != NULL && xQueueSend(db_espnow_send_recv_callback_queue, &evt, ESPNOW_MAXDELAY) != pdTRUE) {
-        ESP_LOGW(TAG, "Send to receive queue fail");
+    if (db_espnow_send_recv_callback_queue == NULL || xQueueSend(db_espnow_send_recv_callback_queue, &evt, 0) != pdTRUE) {
+        atomic_fetch_add(&s_rx_queue_dropped, 1);
         free(recv_cb->data);
     }
 }
@@ -519,7 +417,7 @@ static void db_espnow_receive_callback(const esp_now_recv_info_t *recv_info, con
  * @return Structure containing all ESP-NOW broadcast connection quality information
  */
 db_esp_now_clients_list_t *db_espnow_broadcast_peers_list_create() {
-    db_esp_now_clients_list_t *client_list = malloc(sizeof(db_esp_now_clients_list_t)); // Allocate memory for the list
+    db_esp_now_clients_list_t *client_list = calloc(1, sizeof(db_esp_now_clients_list_t)); // Allocate memory for the list
     if (client_list == NULL) { // Check if the allocation failed
         return NULL; // Return NULL to indicate an error
     }
@@ -568,6 +466,7 @@ void deinit_espnow_all(){
 esp_err_t db_espnow_init() {
     ESP_LOGI(TAG, "Initializing ESP-NOW parameters");
     db_esp_now_clients_list = db_espnow_broadcast_peers_list_create();
+    if (db_esp_now_clients_list == NULL) return ESP_ERR_NO_MEM;
     /* Init Queue for ESP-NOW internal callbacks when packet is finally sent or received */
     db_espnow_send_recv_callback_queue = xQueueCreate(ESPNOW_QUEUE_SIZE, sizeof(db_espnow_event_t));
     if (db_espnow_send_recv_callback_queue == NULL) {
@@ -589,6 +488,15 @@ esp_err_t db_espnow_init() {
 
     /* Initialize ESP-NOW and register sending and receiving callback function. */
     ESP_ERROR_CHECK(esp_now_init());
+    uint32_t version = 0;
+    ESP_ERROR_CHECK(esp_now_get_version(&version));
+    s_v2 = DB_PARAM_ESPNOW_V2 != 0;
+    if (s_v2 && version < 2U) {
+        ESP_LOGE(TAG, "ESP-NOW v2 requested but SDK reports version %lu", (unsigned long) version);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    ESP_LOGI(TAG, "SDK ESP-NOW version %lu, selected transport v%u (reboot to change)",
+             (unsigned long) version, s_v2 ? 2U : 1U);
     ESP_ERROR_CHECK(esp_now_register_send_cb(db_espnow_send_callback));
     ESP_ERROR_CHECK(esp_now_register_recv_cb(db_espnow_receive_callback));
 
@@ -598,8 +506,9 @@ esp_err_t db_espnow_init() {
     if (!esp_now_is_peer_exist(BROADCAST_MAC)) ESP_ERROR_CHECK(esp_now_add_peer(&peer));
 
     /* Limit payload size to the max we can do */
-    if (DB_PARAM_SERIAL_PACK_SIZE > DB_ESPNOW_PAYLOAD_MAXSIZE || DB_PARAM_SERIAL_PACK_SIZE < 1) {
-        DB_PARAM_SERIAL_PACK_SIZE = DB_ESPNOW_PAYLOAD_MAXSIZE;
+    if (DB_PARAM_SERIAL_PACK_SIZE > db_espnow_payload_max() || DB_PARAM_SERIAL_PACK_SIZE < 1) {
+        DB_PARAM_SERIAL_PACK_SIZE = (uint16_t) (db_espnow_payload_max() < DB_SERIAL_PACK_SIZE_MAX ?
+                                                   db_espnow_payload_max() : DB_SERIAL_PACK_SIZE_MAX);
     } else {
         // all good
     }
@@ -647,6 +556,7 @@ bool db_espnow_schedule_internal_telemetry_packet() {
     db_espnow_queue_event_t evt;
     // Set payload of DroneBridge for ESP32 ESP-NOW packet
     evt.data = malloc(payload_size);
+    if (evt.data == NULL) return false;
     memcpy(evt.data, db_esp_now_clients_list, payload_size);
     evt.data_len = payload_size;
     evt.packet_type = DB_ESP_NOW_PACKET_TYPE_INTERNAL_TELEMETRY;
@@ -681,22 +591,16 @@ _Noreturn void process_espnow_data() {
     bool send_internal_telemetry_frame = false;    // flag that indicates a new internal telemetry frame shall be sent
     int delay_timer_cnt = 0;
     while(1) {
+        if (atomic_exchange(&s_send_complete, false)) {
+            ready_to_send = true;
+            if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND && send_internal_telemetry_frame) {
+                send_internal_telemetry_frame = !db_espnow_schedule_internal_telemetry_packet();
+            }
+        }
+        db_espnow_log_stats();
         if (db_espnow_send_recv_callback_queue == NULL) ESP_LOGE(TAG, "db_espnow_send_recv_callback_queue is NULL!");
         if(db_espnow_send_recv_callback_queue != NULL && xQueueReceive(db_espnow_send_recv_callback_queue, &evt, 0) == pdTRUE) {
             switch (evt.id) {
-                case DB_ESPNOW_SEND_CB: {
-                    // db_espnow_event_send_cb_t *send_cb = &evt.info.send_cb;  // no needed for now
-                    // indicate that we can send next packet - the last sending callback has returned, so we keep the order
-                    // of packets. ESP-NOW by default does not guarantee the order when many packets are sent in quick succession
-                    ready_to_send = true;
-                    if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND && send_internal_telemetry_frame) {
-                        send_internal_telemetry_frame = !db_espnow_schedule_internal_telemetry_packet();
-                    } else {
-                        // try to immediately send the next packet if available and set ready_to_send accordingly
-                        ready_to_send = !db_read_uart_queue_and_send();
-                    }
-                    break;
-                }
                 case DB_ESPNOW_RECV_CB: {
                     db_espnow_event_recv_cb_t *recv_cb = &evt.info.recv_cb;
                     db_espnow_process_rcv_data(recv_cb->data, recv_cb->data_len, recv_cb->mac_addr, recv_cb->rssi,

@@ -24,13 +24,12 @@
 #include <stdint.h>
 #include <esp_now.h>
 #include "db_espnow_limits.h"
+#include "db_espnow_wire.h"
 
 #define ESPNOW_QUEUE_SIZE   6
 #define ESPNOW_MAXDELAY     512
-#define DB_ESPNOW_AES_IV_LEN       12   // 96 bit
-#define DB_ESPNOW_AES_TAG_LEN      16
 #define DB_ESPNOW_AES_KEY_LEN      256  // in bits 128 & 192 are supported by ESP32
-#define DB_ESPNOW_PAYLOAD_MAXSIZE  (ESP_NOW_MAX_DATA_LEN-DB_ESPNOW_AES_IV_LEN-DB_ESPNOW_AES_TAG_LEN-6-1) // (origin, packet_type, seq_num) = 6 bytes, payload_length_decrypted = 1 byte
+#define DB_ESPNOW_PAYLOAD_MAXSIZE DB_ESPNOW_LEGACY_PAYLOAD_MAX
 
 #define IS_BROADCAST_ADDR(addr) (memcmp(addr, BROADCAST_MAC, ESP_NOW_ETH_ALEN) == 0)
 
@@ -39,7 +38,7 @@ extern QueueHandle_t db_uart_write_queue;    // Queue that contains data to be w
 
 typedef struct {
     int8_t gnd_rssi;               // RSSI in dBm of that peer when we received the last message
-    uint16_t last_seq_num;          // last sequ. number received by the GND station ToDO: Not something we need to send via internal telemetry
+    uint16_t last_seq_num;          // low 16 bits retained for legacy telemetry; full sequence is tracked locally
     uint16_t gnd_rx_lost_packets;   // number of lost packets on the GND side
     uint8_t broadcast_peer_mac[ESP_NOW_ETH_ALEN];  // mac address of a peer that sent us broadcast messages
 } __attribute__((__packed__)) db_esp_now_bpeer_info_t;
@@ -65,7 +64,7 @@ typedef struct {
     uint8_t mac_addr[ESP_NOW_ETH_ALEN];
     int8_t rssi;
     int8_t noise_floor;
-    uint8_t data_len;
+    uint16_t data_len;
     uint8_t *data;
 } db_espnow_event_recv_cb_t;
 
@@ -80,31 +79,22 @@ typedef struct {
     db_espnow_event_info_t info;
 } db_espnow_event_t;
 
-typedef enum {
-    DB_ESP_NOW_PACKET_TYPE_DATA = 0,
-    DB_ESP_NOW_PACKET_TYPE_INTERNAL_TELEMETRY = 1,
-} db_espnow_queue_event_type_t;
-
 /* Element of db_espnow_send_queue. */
 typedef struct {
-    uint8_t data_len;
+    uint16_t data_len;
     uint8_t *data;
     db_espnow_queue_event_type_t packet_type;   // only relevant when reading queue that sends via ESP-NOW
-} __attribute__((__packed__)) db_espnow_queue_event_t;
+} db_espnow_queue_event_t;
 
 /** Element of db_uart_write_queue, including the source stream identity. */
 typedef struct {
-    uint8_t data_len;
+    uint16_t data_len;
     uint8_t *data;
     uint8_t source_mac[ESP_NOW_ETH_ALEN];
     uint32_t seq_num;
     uint8_t origin;
+    uint8_t packet_type;
 } db_espnow_uart_queue_event_t;
-
-enum {
-    DB_ESPNOW_ORIGIN_GND = 0,
-    DB_ESPNOW_ORIGIN_AIR = 1,
-};
 
 typedef struct {
     uint8_t origin;                         // type: db_espnow_data_origin_t: 0=packet sent by GCS - 1=packet sent by drone
@@ -126,6 +116,15 @@ typedef struct {
 } __attribute__((__packed__)) db_esp_now_packet_t;  // total size must be <=250bytes (ESP-NOW requirement)
 
 void db_start_espnow_module();
+
+/** Return the boot-selected transport mode; parameter changes take effect after reboot. */
+bool db_espnow_v2_enabled(void);
+
+/** Return the maximum user payload of the boot-selected transport envelope. */
+size_t db_espnow_payload_max(void);
+
+/** Copy one complete correction bundle to the TX queue without blocking; false means it was dropped. */
+bool db_espnow_queue_rtcm(const uint8_t *bundle, size_t length);
 
 _Noreturn void process_espnow_data();
 

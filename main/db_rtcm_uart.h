@@ -28,6 +28,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <esp_err.h>
 
 /**
@@ -45,6 +46,9 @@ esp_err_t db_rtcm_uart_init(void);
  * @return true if the RTK GPS output is running. GPS_RTCM_DATA must then not be forwarded to the flight controller.
  */
 bool db_rtcm_uart_is_active(void);
+
+/** Validate and write one complete RTCM3 frame atomically with respect to the UART queue; false means dropped. */
+bool db_rtcm_uart_write_frame(const uint8_t *frame, size_t length);
 
 /**
  * Hands the content of one GPS_RTCM_DATA message to the RTK GPS output. Fragments are re-assembled; complete blocks are

@@ -205,8 +205,14 @@ void db_send_to_all_udp_clients(const uint8_t *data, uint data_length) {
  * @param data_length Length of the payload data. Must not be bigger than DB_ESPNOW_PAYLOAD_MAXSIZE - fails otherwise
  */
 void db_send_to_all_espnow(uint8_t data[], const uint16_t *data_length) {
+    if (data == NULL || data_length == NULL || *data_length == 0 ||
+        *data_length > db_espnow_payload_max() || db_espnow_send_queue == NULL) return;
     db_espnow_queue_event_t evt;
     evt.data = malloc(*data_length);
+    if (evt.data == NULL) {
+        ESP_LOGW(TAG, "ESP-NOW TX allocation failed");
+        return;
+    }
     memcpy(evt.data, data, *data_length);
     evt.data_len = *data_length;
     evt.packet_type = DB_ESP_NOW_PACKET_TYPE_DATA;
@@ -236,14 +242,14 @@ void db_send_to_all_clients(int tcp_clients[], udp_conn_list_t *n_udp_conn_list,
         case DB_WIFI_MODE_ESPNOW_AIR:
         case DB_WIFI_MODE_ESPNOW_GND:
             // ESP-NOW mode
-            if (data_length > DB_ESPNOW_PAYLOAD_MAXSIZE) {
+            if (data_length > db_espnow_payload_max()) {
                 // Data not properly sized, split into multiple packets
                 uint16_t sent_bytes = 0;
                 uint16_t next_chunk_len = 0;
                 do {
                     next_chunk_len = data_length - sent_bytes;
-                    if (next_chunk_len > DB_ESPNOW_PAYLOAD_MAXSIZE) {
-                        next_chunk_len = DB_ESPNOW_PAYLOAD_MAXSIZE;
+                    if (next_chunk_len > db_espnow_payload_max()) {
+                        next_chunk_len = (uint16_t) db_espnow_payload_max();
                     }
                     db_send_to_all_espnow(&data[sent_bytes], &next_chunk_len);
                     sent_bytes += next_chunk_len;
@@ -288,14 +294,14 @@ void db_send_to_all_radio_clients(uint8_t data[], uint16_t data_length) {
         case DB_WIFI_MODE_ESPNOW_AIR:
         case DB_WIFI_MODE_ESPNOW_GND:
             // ESP-NOW mode
-            if (data_length > DB_ESPNOW_PAYLOAD_MAXSIZE) {
+            if (data_length > db_espnow_payload_max()) {
                 // Data not properly sized, split into multiple packets
                 uint16_t sent_bytes = 0;
                 uint16_t next_chunk_len = 0;
                 do {
                     next_chunk_len = data_length - sent_bytes;
-                    if (next_chunk_len > DB_ESPNOW_PAYLOAD_MAXSIZE) {
-                        next_chunk_len = DB_ESPNOW_PAYLOAD_MAXSIZE;
+                    if (next_chunk_len > db_espnow_payload_max()) {
+                        next_chunk_len = (uint16_t) db_espnow_payload_max();
                     }
                     db_send_to_all_espnow(&data[sent_bytes], &next_chunk_len);
                     sent_bytes += next_chunk_len;
@@ -525,7 +531,13 @@ _Noreturn void control_module_esp_now() {
                                  &db_msp_ltm_port);
         // read queue that was filled by esp-now task to check for data that needs to be sent via serial link
         if (db_uart_write_queue != NULL && xQueueReceive(db_uart_write_queue, &db_espnow_uart_evt, 1) == pdTRUE) {
-            if (DB_PARAM_SERIAL_PROTO == DB_SERIAL_PROTOCOL_MAVLINK) {
+            if (db_espnow_uart_evt.packet_type == DB_ESP_NOW_PACKET_TYPE_RTCM) {
+                if (DB_PARAM_SERIAL_PROTO == DB_SERIAL_PROTOCOL_MAVLINK &&
+                    DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR &&
+                    db_espnow_uart_evt.origin == DB_ESPNOW_ORIGIN_GND) {
+                    db_handle_rtcm_bundle(db_espnow_uart_evt.data, db_espnow_uart_evt.data_len);
+                }
+            } else if (DB_PARAM_SERIAL_PROTO == DB_SERIAL_PROTOCOL_MAVLINK) {
                 // Parse, so we can listen in and react to certain messages - function will send parsed messages to serial link.
                 // We can not write to serial first since we might inject packets and do not know when to do so to not "destroy" an existing packet
                 bool sequence_gap = false;

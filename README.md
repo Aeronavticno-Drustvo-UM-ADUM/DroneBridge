@@ -118,6 +118,21 @@ When the input stays quiet for the serial read timeout while the framer still wa
 
 In this mode the ground station does not parse MAVLink on its serial port. To leave it, use the web interface (short press on the boot button for access point mode). The framer and splitter are unit tested on the host (`test/db_rtcm_test.c`, incl. a fuzz test, run it with `RTCM_FUZZ_ROUNDS=300000` for a long run). `test/rtcm_stress.py` stress tests the complete link on hardware.
 
+### ESP-NOW RTCM v2 (experimental)
+
+The opt-in `espnow_v2` setting (REST API/web interface; MAVLink numeric parameter `ESPNOW_V2`) selects the authenticated DroneBridge v2 ESP-NOW envelope. It defaults to `0` (disabled) and takes effect after reboot. Configure the setting on both GND and AIR units. This custom envelope is not the raw GPESPY RTC1 protocol.
+
+With v2 enabled, the GND unit in serial protocol `6` converts each complete, CRC-valid RTCM3 frame into all of its standard MAVLink 2 `GPS_RTCM_DATA` (#233) fragments, then places the entire fragment bundle in one ESP-NOW packet of at most 1470 bytes. The completed bundle is queued for immediate transmission, independently of `trans_pack_size` and `serial_timeout`. The AIR unit in MAVLink mode accepts v2 bundles only when v2 is enabled; it continues to accept legacy ESP-NOW packets regardless. It validates the whole bundle and RTCM CRC before writing the original complete frame once to the configured RTCM UART. Invalid bundles are dropped. If validation succeeds but the dedicated RTCM UART is inactive, the validated original #233 bundle is forwarded to the flight-controller serial port. RTCM3 frames up to the protocol maximum of 1029 bytes are supported.
+
+V2 is intended for a controlled comparison with the existing #233 forwarding path. It does not add retries, forward error correction, or a delivery guarantee. To compare paths, manually set the mode and reboot both units between runs while keeping wiring, stream, baud rate, RF conditions, frame sizes, and byte rate the same. `test/rtcm_v2_bench.py` sends unique CRC-valid synthetic RTCM3 frames and compares exact frames at the AIR raw RTCM UART; its type 1074 payload is test data, not valid GNSS corrections. For example, run `python3 test/rtcm_v2_bench.py --self-test` for its hardware-free framing check, then perform one run per mode:
+
+```sh
+python3 test/rtcm_v2_bench.py --gnd /dev/ttyUSB0 --air /dev/ttyUSB1 --mode legacy --count 1000 --rate 5000 --payload-length 150 --json legacy.json
+python3 test/rtcm_v2_bench.py --gnd /dev/ttyUSB0 --air /dev/ttyUSB1 --mode v2 --count 1000 --rate 5000 --payload-length 150 --json v2.json
+```
+
+Connect the GND adapter to the ground unit's RTCM input and the AIR adapter to the AIR unit's raw RTCM output UART. Set serial protocol `6` on GND, enable RTK UART output on AIR, and configure AIR MAVLink mode. `--rate` is input RTCM frame bytes per second; test the 1029-byte boundary with `--payload-length 1023`. The tool does not configure, reboot, or flash devices. It reports exact matches, losses, duplicate/corrupt/unexpected frames, observed latency and the longest interval between valid AIR frames. Install `pyserial` for hardware runs (`python3 -m pip install pyserial`).
+
 ### RTK GPS output (air units)
 
 Builds made with `config_defaults/sdkconfig.defaults.RTCMAir` (`CONFIG_DB_RTCM_UART`, system console on USB/JTAG) can drive an RTK GNSS receiver on the air side, e.g. a u-blox F9P rover:

@@ -513,6 +513,14 @@ db_parameter_t db_param_rtcm_baud = {
  */
 db_parameter_t *db_params[DB_PARAM_TOTAL_NUM] = {NULL};
 
+/** Opt into the versioned ESP-NOW v2 envelope at next boot; all intended receivers must be upgraded. */
+db_parameter_t db_param_espnow_v2 = {
+        .db_name = "espnow_v2",
+        .type = UINT8,
+        .mav_t = {.param_name = "ESPNOW_V2", .param_index = 21, .param_type = MAV_PARAM_TYPE_UINT8},
+        .value = {.db_param_u8 = {.value = 0, .default_value = 0, .min = 0, .max = 1}}
+};
+
 /**
  * Leaks memory. Only call during init of the parameters.
  * Inits a string parameter with the supplied values and ranges.
@@ -621,7 +629,8 @@ void db_param_init_parameters() {
             &db_param_espnow_air2air,
             &db_param_rtcm_en,
             &db_param_rtcm_gpio_tx,
-            &db_param_rtcm_baud
+            &db_param_rtcm_baud,
+            &db_param_espnow_v2
     };
     memcpy(db_params, db_params_l, sizeof(db_params_l));
 }

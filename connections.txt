@@ -1,0 +1,143 @@
+BENCH CONNECTIONS — 2026-11-14
+
+DEVICE / MAC PORT
+  INAV flight controller (COWBOYH743, INAV 10.0.0)
+    /dev/cu.usbmodem346B396234341
+    USB: MSP configuration and GPS status monitoring.
+    Screenshot shows the equivalent /dev/tty.usbmodem346B396234341.
+
+  DroneBridge AIR (ESP32-C6)
+    /dev/cu.usbmodem11201
+    MAC: F0:F5:BD:07:68:5C
+    Native USB: firmware flashing / boot logs.
+
+  DroneBridge GND (ESP32-C3 / Beetle)
+    /dev/cu.usbmodem1134101
+    MAC: F0:F5:BD:F4:D7:98
+    Native USB: correction data input from the computer.
+
+  INAV GPS TTL adapter (CH340)
+    /dev/cu.usbserial-11310
+    Connected to INAV UART3 (T3/R3), confirmed by user.
+    Computer sends emulated F9 rover UBX messages and receives GPS setup requests.
+
+  AIR RTCM TTL adapter (CH340)
+    /dev/cu.usbserial-11320
+    Connected to AIR's dedicated RTCM output; identified from C6 boot output
+    and verified by receiving CRC-valid RTCM frames.
+    Computer receives raw RTCM corrections for the rover emulator.
+
+WIRING / SIGNAL DIRECTION
+  AIR main telemetry UART <-> INAV UART5 (user confirmed UART5):
+    AIR GPIO19 TX  -> INAV R5 (RX)
+    AIR GPIO20 RX  <- INAV T5 (TX)
+    AIR GND        -- INAV GND
+    Corrected after the user identified the actual wires as GPIO19/20.
+    Both directions verified with MAVLink through INAV UART5 passthrough;
+    normal INAV telemetry was also received at GND.
+
+  INAV GPS UART3 <-> TTL adapter /dev/cu.usbserial-11310:
+    Adapter TX     -> INAV R3 (RX): emulated GPS UBX data
+    Adapter RX     <- INAV T3 (TX): UBX configuration requests
+    Adapter GND    -- INAV GND
+
+  AIR RTCM output -> TTL adapter /dev/cu.usbserial-11320:
+    AIR GPIO16 TX  -> Adapter RX: raw RTCM3 corrections
+    Adapter TX     -- leave disconnected (receive-only connection)
+    Adapter GND    -- AIR GND
+
+  Use 3.3 V UART logic and a common signal ground. Do not connect the adapters'
+  VCC pins to already powered boards. Each RX must have only one TX driver.
+
+DATA PATH
+  Computer correction source
+    -> GND USB -> ESP-NOW radio -> AIR -> GPIO16 RTCM output
+    -> TTL 11320 RX -> computer F9 rover emulator
+    -> TTL 11310 TX -> INAV R3 (GPS input)
+
+  GPS configuration replies:
+    INAV T3 -> TTL 11310 RX -> computer F9 rover emulator
+
+  Verified position telemetry path:
+    INAV T5 -> AIR GPIO20 RX -> ESP-NOW broadcast
+
+SERIAL SETTINGS AND VERIFICATION STATUS
+  AIR main telemetry: MAVLink, 115200 baud, TX GPIO19 / RX GPIO20.
+  AIR dedicated RTCM output: enabled, 115200 baud, TX GPIO16.
+  Emulator / INAV GPS target: UBLOX, 115200 baud, GPS auto-baud OFF.
+  INAV UART5 target: MAVLink telemetry, 115200 baud.
+
+  INAV settings applied and verified after normal reboot on 2026-11-14:
+    GPS feature enabled; UART3 function GPS at 115200 baud.
+    UART5 function MAVLink telemetry at 115200 baud.
+    GPS provider UBLOX, auto-config ON, auto-baud OFF, navigation rate 8 Hz.
+    USB MSP and the UART1 receiver configuration were preserved.
+  Previous settings: build/hardware-tests/inav-before-f9.json
+  No INAV firmware changes or flashes have been performed.
+
+  GND USB -> radio -> AIR RTCM TTL -> F9 emulator -> INAV GPS passed:
+    48 of 48 synthetic RTCM frames received byte-for-byte, zero bad CRCs.
+    INAV accepted the emulated GPS: 18 satellites, latitude 46 deg,
+    longitude 14 deg, altitude 300 m MSL; 37 matching GPS status samples.
+    Six UBX configuration commands accepted; zero rejected.
+    Emulator simulated 3D -> float -> fixed -> 3D as corrections started
+    and stopped. This is simulated quality, not an actual RTK solution.
+  INAV -> AIR -> radio -> GND GPS return path also passed after correcting
+  AIR's telemetry pins to TX19/RX20. For this check GND was temporarily in
+  MAVLink mode (protocol 4), corrections were sent as MAVLink #233, and
+  normal INAV GPS_RAW_INT telemetry matched the emulated position.
+  GND raw-RTCM mode (protocol 6) suppresses USB return telemetry by design.
+  Return-loop evidence: build/hardware-tests/latency-ab/full-loop-result.json
+  Latest GPS-loop evidence (v2):
+    build/hardware-tests/v2-flash/full-loop-result.json and full-loop.log
+  This short test does not establish RF packet-loss performance.
+
+  ESP-NOW v2 flashed and enabled on BOTH AIR and GND on 2026-11-14:
+    Built with ESP-IDF 5.4.4; espnow_v2=1 saved on both boards.
+    Existing pairing and other saved settings preserved.
+    AIR log confirms SDK ESP-NOW version 2 and selected transport v2.
+    AIR observed radio packets up to 1151 bytes.
+    Transport bench at 5000 input bytes/second:
+      RTCM frame size    Delivered
+      126 bytes          100 / 100
+      720 bytes          100 / 100
+      721 bytes          100 / 100
+      906 bytes          100 / 100
+      1029 bytes         100 / 100
+    Zero losses, duplicates, unknown frames, or bad RTCM CRCs in this run.
+    Mixed-size GPS loop then passed with another 48 / 48 frames.
+    All injected correction frames were synthetic test data, not real GNSS
+    corrections. Larger frames worked; no poor-signal RF test was performed.
+    Firmware/settings backups and test evidence:
+      build/hardware-tests/v2-flash/
+    Both test processes stopped normally; emulator is not left running.
+
+  Older settings.txt contains conflicting AIR pin notes (GPIO16/17).
+  The previous AIR configuration was TX18/RX19; that did not match the wires.
+  Current verified telemetry pins are TX19/RX20; dedicated RTCM output is TX16.
+  Earlier flash backups contain the old TX18/RX19 configuration.
+  Corrected AIR v2 settings image:
+    build/hardware-tests/latency-ab/air-v2-pins19-20-nvs.bin
+
+  Latency, overload, malformed-input and random MAVLink test results:
+    build/hardware-tests/latency-ab/summary.json
+    build/hardware-tests/latency-ab/latency-comparison.json
+    build/hardware-tests/latency-ab/airtime-estimates.json
+  Random MAVLink at 40 messages/second in each direction:
+    v1: 397 / 400 delivered; v2: 399 / 400 delivered.
+    Test messages included HEARTBEAT, ATTITUDE, GPS_RAW_INT, STATUSTEXT,
+    and 267-byte ENCAPSULATED_DATA. No control commands or parameter writes.
+    These short runs do not establish a reliable RF loss-rate comparison.
+    Clean messages recovered after malformed MAVLink input; correction
+    messages interleaved with that malformed stream were discarded.
+  Overload at 20000 input bytes/second exceeds the 115200-baud RTCM UART.
+    For 1029-byte frames: v1 delivered 7 / 60 with CRC failures, v2 delivered
+    37 / 60 with no output CRC failures. Both recovered on clean paced input.
+    Unpaced bursts also dropped frames; v2's bounded queue does not make
+    arbitrary bursts lossless. Pace correction input below UART capacity.
+  Final state after testing: both radios v2; GND restored to raw-RTCM
+  protocol 6; AIR MAVLink protocol 4 with TX19/RX20 and dedicated RTCM TX16.
+  This final configuration passed another 48 / 48 mixed-size corrections
+  into the emulator and 37 matching INAV GPS status samples.
+  No test processes or emulators were left running.
+  macOS port names can change after reconnecting USB devices.

@@ -46,6 +46,8 @@
 #include "db_mavlink_msgs.h"
 #include "db_rtcm.h"
 #include "db_rtcm_uart.h"
+#include "db_rtcm_bundle.h"
+#include "db_esp_now.h"
 
 #define TAG "DB_SERIAL"
 
@@ -532,6 +534,33 @@ static db_rtcm3_framer_t db_rtcm_framer;    // static zero init = empty framer
 static fmav_status_t fmav_status_rtcm;      // transmit sequence of the generated GPS_RTCM_DATA messages
 static uint8_t db_rtcm_mav_sequence = 0;    // 5 bit GPS_RTCM_DATA sequence id for fragmented RTCM messages
 
+_Static_assert(DB_RTCM_BUNDLE_MAX <= DB_ESPNOW_V2_PAYLOAD_MAX, "A complete correction must fit one v2 packet");
+
+/** Validate one self-contained correction before delivering it; no partial state is shared between radio sources. */
+void db_handle_rtcm_bundle(const uint8_t *bundle, size_t length) {
+    static uint8_t frame[DB_RTCM3_MAX_FRAME_LEN];
+    static uint32_t valid, invalid;
+    static int64_t last_log_us;
+    const size_t frame_length = db_rtcm_bundle_decode(bundle, length, frame, sizeof(frame));
+    if (frame_length == 0) {
+        invalid++;
+    } else {
+        valid++;
+        db_status_led_mark_radio_rx();
+        if (db_rtcm_uart_is_active()) {
+            db_rtcm_uart_write_frame(frame, frame_length);
+        } else {
+            // The entire bundle is validated before any of its #233 bytes reach the flight controller.
+            write_to_serial(bundle, (unsigned int) length);
+        }
+    }
+    const int64_t now = esp_timer_get_time();
+    if (now - last_log_us >= 10000000) {
+        last_log_us = now;
+        ESP_LOGI(TAG, "RTCM v2 bundles: valid=%lu invalid=%lu", (unsigned long) valid, (unsigned long) invalid);
+    }
+}
+
 /**
  * Adds one complete MAVLink frame to the radio send buffer, using the same rules as the MAVLink serial mode:
  * the buffer is sent first if the frame does not fit, and a frame larger than the packet size is sent in chunks.
@@ -575,6 +604,13 @@ static void db_rtcm_buffer_mavlink_frame(db_rtcm_to_mavlink_ctx_t *ctx, uint8_t 
  */
 static void db_rtcm_frame_to_mavlink(const uint8_t *frame, uint16_t frame_length, void *context) {
     db_rtcm_to_mavlink_ctx_t *ctx = (db_rtcm_to_mavlink_ctx_t *) context;
+    if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND && db_espnow_v2_enabled()) {
+        static uint8_t bundle[DB_RTCM_BUNDLE_MAX];
+        const size_t length = db_rtcm_bundle_encode(frame, frame_length, DB_RTCM_MAV_SYS_ID, db_get_mav_comp_id(),
+                                                    &db_rtcm_mav_sequence, &fmav_status_rtcm, bundle, sizeof(bundle));
+        if (length > 0) db_espnow_queue_rtcm(bundle, length);
+        return; // A complete correction is queued now, without packet-size batching or the serial idle timer.
+    }
     db_rtcm_mav_part_t parts[DB_RTCM_MAV_MAX_PARTS];
     const uint8_t part_count = db_rtcm_mav_split(frame, frame_length, &db_rtcm_mav_sequence, parts);
     for (uint8_t i = 0; i < part_count; i++) {

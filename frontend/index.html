@@ -106,6 +106,15 @@
                     <div class="info note">Binding creates the ESP-NOW link secret automatically. Rotating it disconnects all currently bound AIR units; they need to be re-bound.<br>Leave it empty only to use the legacy Wi-Fi password for ESP-NOW.<br>AIR and GND must have matching secrets.</div>
                 </div>
             </div>
+            <div class="row" id="espnow_v2_div">
+                <div class="twelve columns">
+                    <div class="checkbox-wrapper-14">
+                        <input id="espnow_v2" name="espnow_v2" type="checkbox" class="switch">
+                        <label for="espnow_v2">Use ESP-NOW v2 large packets</label>
+                    </div>
+                    <div class="info note">Enable on GND and AIR only after upgrading every receiver. Requires a reboot. In RTK base mode, each complete correction is sent immediately; it does not wait for the packet-size or serial-timeout setting. Larger packets do not guarantee delivery.</div>
+                </div>
+            </div>
             <div class="row" id="espnow_air2air_div">
                 <div class="twelve columns">
                     <div class="checkbox-wrapper-14">
