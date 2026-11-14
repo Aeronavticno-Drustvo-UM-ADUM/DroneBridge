@@ -37,6 +37,15 @@ cmake --build build --target db_esp32_unit_tests
 This target creates a separate native test build below `build/unit-tests`, then
 builds and runs it with CTest. A host C compiler is required.
 
+The serial-read error contract is exercised against both driver backends using
+the production wrapper and injected driver results:
+
+```sh
+python3 -m unittest discover -s test -p test_serial_read_contract.py
+```
+
+This requires a host C compiler with AddressSanitizer and UBSan support.
+
 ## F9 rover emulator
 
 `f9_rover_emulator.py` receives raw RTCM from the AIR output and generates native

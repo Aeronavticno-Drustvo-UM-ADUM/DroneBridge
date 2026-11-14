@@ -141,3 +141,33 @@ SERIAL SETTINGS AND VERIFICATION STATUS
   into the emulator and 37 matching INAV GPS status samples.
   No test processes or emulators were left running.
   macOS port names can change after reconnecting USB devices.
+
+UART BASE INPUT OPTION (compiled, not flashed or physically tested)
+  GND currently takes correction data over USB. AIR already uses UART.
+  A separate C3 build now selects CONFIG_DB_SERIAL_OPTION_UART=y and keeps
+  CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y for USB console/flashing.
+  The monitoring GND can keep its existing USB-data build.
+  Base GND keeps role ESP-NOW GND, raw-RTCM protocol 6 and espnow_v2=1.
+  Set its real UART RX/TX pins and baud BEFORE using the UART build: current
+  saved GPIO0/GPIO0 values are placeholders, not a valid UART connection.
+  Proposed free exposed pair for the Beetle C3, subject to board revision:
+    App UART1 TX GPIO0 (normally leave disconnected for correction input)
+    App UART1 RX GPIO1 <- base F9P TX2, at 115200 baud / 8N1
+    Common signal GND; 3.3 V logic; no adapter VCC connection.
+  GPIO18/19 are USB pins on C3; do not copy the C6 telemetry pin mapping.
+  A PC UART bench needs a spare TX wire/adapter or the real base output.
+  At 115200/8N1 capacity is 11520 bytes/s; observed RTCM mean was 2142 B/s.
+  UART RX buffering is 1024 bytes versus 4096 for USB data; validate bursts
+  and overrun recovery, rather than relying on the average load alone.
+  Compiled C3 UART image (includes serial-read error guard):
+    build/hardware-tests/full-check-20261114/c3-uart-build-final/db_esp32.bin
+
+EXTENDED CHECK STATUS
+  Full evidence: build/hardware-tests/full-check-20261114/summary.json
+  A signed driver error could previously become a huge unsigned length;
+  the central read wrapper now returns zero on invalid counts. Regression
+  tests reproduce the old failure and pass with the guard for UART and USB.
+  The guard was built and flashed on both radios; INAV firmware is unchanged.
+  Custom ADUM_GPS_PVT transport is tested independently of INAV consumption.
+  Aviation qualification, anti-replay, fixed-source checks and the INAV
+  STATIC/PPP enum correction remain required; this is not a lossless link.

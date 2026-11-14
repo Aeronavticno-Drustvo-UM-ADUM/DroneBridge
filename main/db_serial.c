@@ -170,15 +170,29 @@ void write_to_serial(const uint8_t data_buffer[], const unsigned int data_length
  * Read data from the open serial interface in non-blocking fashion.
  * @param uart_read_buf Pointer to buffer to put the read bytes into
  * @param length Max length to read
- * @return number of read bytes
+ * Invalid arguments or driver errors are treated as no data. Never expose a
+ * negative driver result to callers that store byte counts in unsigned types.
+ * @return Number of read bytes, or zero on idle/error.
  */
 int db_read_serial(uint8_t *uart_read_buf, uint length) {
+    if (uart_read_buf == NULL || length == 0U) return 0;
 #ifdef CONFIG_DB_SERIAL_OPTION_JTAG
-    return usb_serial_jtag_read_bytes(uart_read_buf, length, 0);
+    const int bytes_read = usb_serial_jtag_read_bytes(uart_read_buf, length, 0);
 #else
     // UART based serial socket for communication with FC or GCS via FTDI - configured by pins in the web interface
-    return uart_read_bytes(UART_NUM, uart_read_buf, length, 0);
+    const int bytes_read = uart_read_bytes(UART_NUM, uart_read_buf, length, 0);
 #endif
+    if (bytes_read < 0 || (uint) bytes_read > length) {
+        // Retain evidence of persistent faults without flooding the control task's console.
+        static uint32_t read_errors;
+        if (read_errors < UINT32_MAX) read_errors++;
+        if ((read_errors & (read_errors - 1U)) == 0U) {
+            ESP_LOGW(TAG, "Serial read returned invalid count %d (errors=%lu)", bytes_read,
+                     (unsigned long) read_errors);
+        }
+        return 0;
+    }
+    return bytes_read;
 }
 
 /**
