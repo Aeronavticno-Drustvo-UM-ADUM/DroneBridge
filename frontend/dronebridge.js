@@ -284,6 +284,8 @@ async function get_system_info() {
 		} else {
 			document.getElementById("ant_use_ext_div").style.display = "none";
 		}
+		// RTK GPS output settings only exist in builds made for an RTK GNSS receiver
+		document.getElementById("rtcm_uart_div").style.display = parseInt(json_data["has_rtcm_uart"]) === 1 ? "block" : "none";
 		return true;
 	} catch (error) {
 		console.error("Failed to load or display system information:", error);

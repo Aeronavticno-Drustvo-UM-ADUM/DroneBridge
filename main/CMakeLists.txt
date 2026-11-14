@@ -12,6 +12,7 @@ set(SRCS
         db_mavlink_msgs.c
         db_parameters.c
         db_rtcm.c
+        db_rtcm_uart.c
         db_led_indicator.c
         db_timers.c
 )

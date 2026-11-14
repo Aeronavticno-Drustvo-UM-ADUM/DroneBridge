@@ -118,6 +118,24 @@ When the input stays quiet for the serial read timeout while the framer still wa
 
 In this mode the ground station does not parse MAVLink on its serial port. To leave it, use the web interface (short press on the boot button for access point mode). The framer and splitter are unit tested on the host (`test/db_rtcm_test.c`, incl. a fuzz test, run it with `RTCM_FUZZ_ROUNDS=300000` for a long run). `test/rtcm_stress.py` stress tests the complete link on hardware.
 
+### RTK GPS output (air units)
+
+Builds made with `config_defaults/sdkconfig.defaults.RTCMAir` (`CONFIG_DB_RTCM_UART`, system console on USB/JTAG) can drive an RTK GNSS receiver on the air side, e.g. a u-blox F9P rover:
+
+```
+idf.py -D SDKCONFIG_DEFAULTS="config_defaults/sdkconfig.defaults.RTCMAir" set-target esp32c6
+```
+
+MAVLink `GPS_RTCM_DATA` (#233) received from a ground unit or GCS is re-assembled (same rules as ArduPilot: a lost fragment drops the incomplete block, it never produces a corrupted one) and written as raw RTCM to UART0, TX only. Wire that pin to the receiver's RTCM input (F9P: RX2) and enable RTCM3 input on that receiver port. While the output is active the flight controller never receives #233; all other MAVLink is forwarded as usual. #233 from other air units is dropped.
+
+| Setting (web / MAVLink) | Default | Meaning |
+|---|---|---|
+| `rtcm_en` / `RTCM_EN` | on in RTCMAir builds | enable the output |
+| `rtcm_gpio_tx` / `RTCM_TX_PIN` | default UART0 TX of the chip (ESP32-C6: 16, ESP32-C3: 21) | TX pin to the receiver |
+| `rtcm_baud` / `RTCM_BAUD` | 115200 | must match the receiver's RTCM input port |
+
+At boot the TX pin is checked: it must be a valid output, not a USB or flash pin and not used by the main serial UART (move the flight controller UART to other pins, e.g. TX 18 / RX 19 on a C6). Otherwise the output stays off and the USB log says why. Writing never blocks: if the UART cannot keep up, complete blocks are dropped and counted. The USB log prints the output statistics every 10 s.
+
 ## Use with QGroundControl, Mission Planner or any other GCS
 
 ![QGroundControl](https://docs.qgroundcontrol.com/master/assets/connected_vehicle.C1qygcZV.jpg)

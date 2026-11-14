@@ -45,6 +45,7 @@
 
 #include "db_mavlink_msgs.h"
 #include "db_rtcm.h"
+#include "db_rtcm_uart.h"
 
 #define TAG "DB_SERIAL"
 
@@ -276,6 +277,18 @@ void db_parse_mavlink_from_radio(int *tcp_clients, udp_conn_list_t *udp_conns, u
     for (int i = 0; i < bytes_read; ++i) {
         fmav_result_t result = {0};
         if (fmav_parse_and_check_to_frame_buf(&result, parser->frame_buf, &parser->status, buffer[i])) {
+            if (result.msgid == FASTMAVLINK_MSG_ID_GPS_RTCM_DATA && db_rtcm_uart_is_active()) {
+                // RTK corrections go to the GNSS receiver on the RTK GPS output UART and never to the flight
+                // controller. Only corrections from a ground unit / GCS are used; another AIR unit's #233 is dropped.
+                if (allow_local_endpoint_handling && result.res == FASTMAVLINK_PARSE_RESULT_OK) {
+                    db_status_led_mark_radio_rx();
+                    fmav_frame_buf_to_msg(&msg, &result, parser->frame_buf);
+                    fmav_gps_rtcm_data_t rtcm_data;
+                    fmav_msg_gps_rtcm_data_decode(&rtcm_data, &msg);
+                    db_rtcm_uart_handle_gps_rtcm_data(rtcm_data.flags, rtcm_data.data, rtcm_data.len);
+                }
+                continue;
+            }
             if (db_mavlink_parse_result_is_forwardable(result.res)) {
                 // Another AIR's flow-control reports must not throttle the local FC.
                 const bool peer_air_to_fc = DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR &&

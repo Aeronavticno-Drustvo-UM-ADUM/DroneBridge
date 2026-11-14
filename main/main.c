@@ -47,6 +47,7 @@
 #include "db_espnow_binding.h"
 #include "db_serial.h"
 #include "db_led_indicator.h"
+#include "db_rtcm_uart.h"
 #include "globals.h"
 
 #include <db_timers.h>
@@ -841,6 +842,7 @@ void app_main() {
         netbiosns_set_name("dronebridge");
     }
     ESP_ERROR_CHECK(init_fs());
+    db_rtcm_uart_init();    // before the control module opens the main serial UART; logs and stays off on problems
     db_start_control_module();
 
     db_timer_start_mavlink_heartbeat();

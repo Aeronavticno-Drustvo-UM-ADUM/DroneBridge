@@ -343,6 +343,11 @@ static esp_err_t system_info_get_handler(httpd_req_t *req) {
     cJSON_AddStringToObject(root, "maturity_version", DB_MATURITY_VERSION);
     cJSON_AddNumberToObject(root, "esp_chip_model", chip_info.model);
     cJSON_AddNumberToObject(root, "has_rf_switch", DB_HAS_RF_SWITCH);
+#ifdef CONFIG_DB_RTCM_UART
+    cJSON_AddNumberToObject(root, "has_rtcm_uart", 1);
+#else
+    cJSON_AddNumberToObject(root, "has_rtcm_uart", 0);
+#endif
     char mac_str[18];
     sprintf(mac_str, "%02X:%02X:%02X:%02X:%02X:%02X",
             LOCAL_MAC_ADDRESS[0], LOCAL_MAC_ADDRESS[1], LOCAL_MAC_ADDRESS[2], LOCAL_MAC_ADDRESS[3], LOCAL_MAC_ADDRESS[4], LOCAL_MAC_ADDRESS[5]);

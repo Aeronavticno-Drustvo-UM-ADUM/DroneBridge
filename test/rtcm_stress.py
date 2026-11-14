@@ -162,6 +162,38 @@ class AirReceiver(threading.Thread):
                 self.ledger.add_received(frame)
 
 
+class AirRawReceiver(threading.Thread):
+    """Reads raw RTCM3 from the AIR unit's RTK GPS output UART (what the GNSS receiver gets) and records the frames."""
+
+    def __init__(self, port: str, baud: int, ledger: Ledger):
+        """
+        :param port: Serial port of the USB-UART adapter on the AIR unit's RTK GPS output TX pin
+        :param baud: RTK GPS output baud (rtcm_baud)
+        :param ledger: Ledger to record frames in
+        """
+        super().__init__(daemon=True)
+        self.port = serial.Serial(port, baud, timeout=0.1)
+        self.ledger = ledger
+        self.stop = threading.Event()
+        self.parser = rtk.Rtcm3Parser()
+        self.messages = 0       # bytes received (named like AirReceiver.messages for the summary)
+        self.max_backlog = 0
+
+    def run(self) -> None:
+        """Receive loop until stopped."""
+        while not self.stop.is_set():
+            try:
+                waiting = self.port.in_waiting
+                self.max_backlog = max(self.max_backlog, waiting)
+                data = self.port.read(max(1, waiting))   # read what is there, do not wait for a full buffer
+            except (serial.SerialException, OSError):
+                time.sleep(0.1)
+                continue
+            self.messages += len(data)
+            for frame in self.parser.feed(data):
+                self.ledger.add_received(frame)
+
+
 class AirLogWatcher(threading.Thread):
     """Watches the AIR unit's USB log for reboots and warnings. Also used to reset the AIR unit."""
 
@@ -476,6 +508,8 @@ def main() -> int:
     ap.add_argument("--gnd-baud", type=int, default=115200)
     ap.add_argument("--air", required=True)
     ap.add_argument("--air-baud", type=int, default=115200)
+    ap.add_argument("--air-raw", action="store_true",
+                    help="the adapter is on the AIR unit's RTK GPS output: read raw RTCM instead of GPS_RTCM_DATA")
     ap.add_argument("--air-log", help="AIR unit USB port: watch its log and allow the AIR reset scenario")
     ap.add_argument("--only", help="comma separated scenario names")
     ap.add_argument("--soak", type=int, default=120, help="soak duration in seconds (0 = skip)")
@@ -485,7 +519,7 @@ def main() -> int:
 
     rng = random.Random(args.seed)
     led, fac = Ledger(), FrameFactory()
-    rx = AirReceiver(args.air, args.air_baud, led)
+    rx = AirRawReceiver(args.air, args.air_baud, led) if args.air_raw else AirReceiver(args.air, args.air_baud, led)
     rx.start()
     watcher = None
     if args.air_log:
@@ -555,8 +589,9 @@ def main() -> int:
                                                         r["unexpected"], r.get("p50", "-"), r.get("p95", "-"),
                                                         r.get("max", "-"), "; ".join(notes)))
     total_unexpected = len(led.unexpected)
+    unit = "raw RTCM bytes" if args.air_raw else "#233 messages"
     print(f"\nFrames delivered that were never sent intact: {total_unexpected}   duplicates: {led.duplicates}   "
-          f"#233 messages received: {rx.messages}")
+          f"{unit} received: {rx.messages}")
     if args.json:
         with open(args.json, "w") as fh:
             json.dump({"results": results, "unexpected": total_unexpected, "duplicates": led.duplicates,

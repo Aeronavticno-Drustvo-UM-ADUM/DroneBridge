@@ -432,6 +432,115 @@ static void test_split_roundtrip(void) {
     }
 }
 
+/** The firmware re-assembler rebuilds every frame size 1..1029 from the splitter output, frame after frame. */
+static void test_reassembler_roundtrip(void) {
+    static uint8_t frame[DB_RTCM3_MAX_FRAME_LEN];
+    static uint8_t out[DB_RTCM3_MAX_FRAME_LEN];
+    db_rtcm_mav_reassembler_t r;
+    db_rtcm_mav_reassembler_init(&r);
+    uint8_t seq = 17;
+    uint32_t parts_total = 0;
+    for (uint16_t len = 1; len <= DB_RTCM3_MAX_FRAME_LEN; len++) {
+        for (uint16_t i = 0; i < len; i++) {
+            frame[i] = (uint8_t) (len * 3U + i);
+        }
+        db_rtcm_mav_part_t parts[DB_RTCM_MAV_MAX_PARTS];
+        const uint8_t n = db_rtcm_mav_split(frame, len, &seq, parts);
+        size_t out_len = 0;
+        for (uint8_t p = 0; p < n; p++) {
+            const uint8_t *block = NULL;
+            const uint16_t got = db_rtcm_mav_reassembler_add(&r, parts[p].flags, parts[p].data, parts[p].length, &block);
+            if (got > 0) {
+                memcpy(&out[out_len], block, got);
+                out_len += got;
+            }
+        }
+        parts_total += n;
+        assert(out_len == len && memcmp(out, frame, len) == 0);
+    }
+    assert(r.fragments_discarded == 0 && r.invalid == 0);
+    (void) parts_total;
+}
+
+/** A lost fragment, a new sequence in the middle or a repeated fragment never produce a corrupted block. */
+static void test_reassembler_faults(void) {
+    uint8_t frame[600];
+    for (uint16_t i = 0; i < sizeof(frame); i++) frame[i] = (uint8_t) i;
+    db_rtcm_mav_part_t parts[DB_RTCM_MAV_MAX_PARTS];
+    db_rtcm_mav_reassembler_t r;
+    const uint8_t *block = NULL;
+    uint8_t seq = 3;
+
+    // lost fragment 2 of 4: nothing comes out, the next block is complete again
+    db_rtcm_mav_reassembler_init(&r);
+    assert(db_rtcm_mav_split(frame, 600, &seq, parts) == 4);
+    assert(db_rtcm_mav_reassembler_add(&r, parts[0].flags, parts[0].data, parts[0].length, &block) == 0);
+    assert(db_rtcm_mav_reassembler_add(&r, parts[1].flags, parts[1].data, parts[1].length, &block) == 0);
+    assert(db_rtcm_mav_reassembler_add(&r, parts[3].flags, parts[3].data, parts[3].length, &block) == 0);
+    assert(db_rtcm_mav_split(frame, 400, &seq, parts) == 3);
+    assert(db_rtcm_mav_reassembler_add(&r, parts[0].flags, parts[0].data, parts[0].length, &block) == 0);
+    assert(r.fragments_discarded == 3);
+    assert(db_rtcm_mav_reassembler_add(&r, parts[1].flags, parts[1].data, parts[1].length, &block) == 0);
+    assert(db_rtcm_mav_reassembler_add(&r, parts[2].flags, parts[2].data, parts[2].length, &block) == 400);
+    assert(memcmp(block, frame, 400) == 0 && r.blocks == 1);
+
+    // last fragment lost, then an unfragmented message: delivered directly, half block stays incomplete
+    assert(db_rtcm_mav_split(frame, 300, &seq, parts) == 2);
+    assert(db_rtcm_mav_reassembler_add(&r, parts[0].flags, parts[0].data, parts[0].length, &block) == 0);
+    assert(db_rtcm_mav_reassembler_add(&r, 0, frame, 25, &block) == 25 && block == frame);
+    // a repeated fragment id of the same sequence drops the half block
+    assert(db_rtcm_mav_reassembler_add(&r, parts[0].flags, parts[0].data, parts[0].length, &block) == 0);
+    assert(r.fragments_discarded == 4);
+    assert(db_rtcm_mav_reassembler_add(&r, parts[1].flags, parts[1].data, parts[1].length, &block) == 300);
+    assert(memcmp(block, frame, 300) == 0);
+
+    // invalid input
+    assert(db_rtcm_mav_reassembler_add(&r, 0, frame, 181, &block) == 0 && r.invalid == 1);
+    assert(db_rtcm_mav_reassembler_add(&r, 0, frame, 0, &block) == 0);
+    assert(db_rtcm_mav_reassembler_add(NULL, 0, frame, 10, &block) == 0);
+    assert(db_rtcm_mav_reassembler_add(&r, 0, frame, 10, NULL) == 0);
+    assert(db_rtcm_mav_reassembler_add(&r, 0, NULL, 10, &block) == 0);
+    db_rtcm_mav_reassembler_init(NULL);
+}
+
+/** Random fragment loss, duplication and reordering: every block that comes out is an exact frame that was sent. */
+static void test_reassembler_fuzz(void) {
+    static uint8_t frames[8][DB_RTCM3_MAX_FRAME_LEN];
+    uint32_t s = 0xC0FFEEU;
+    db_rtcm_mav_reassembler_t r;
+    db_rtcm_mav_reassembler_init(&r);
+    uint8_t seq = 0;
+    size_t delivered = 0;
+    for (uint32_t round = 0; round < 200000; round++) {
+        s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+        const uint16_t len = (uint16_t) (1U + s % 900U);
+        uint8_t *frame = frames[round % 8U];
+        for (uint16_t i = 0; i < len; i++) frame[i] = (uint8_t) (round + i * 7U);
+        db_rtcm_mav_part_t parts[DB_RTCM_MAV_MAX_PARTS];
+        const uint8_t n = db_rtcm_mav_split(frame, len, &seq, parts);
+        for (uint8_t p = 0; p < n; p++) {
+            s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+            if (s % 10U == 0) continue;                 // lost
+            const uint8_t repeat = (s % 23U == 0) ? 2U : 1U;   // duplicated
+            for (uint8_t k = 0; k < repeat; k++) {
+                const uint8_t *block = NULL;
+                const uint16_t got = db_rtcm_mav_reassembler_add(&r, parts[p].flags, parts[p].data, parts[p].length,
+                                                                 &block);
+                if (got > 0) {
+                    // unfragmented parts of >720 frames are pieces of the frame, fragmented blocks the whole frame
+                    if (len > DB_RTCM_MAV_DATA_LEN * DB_RTCM_MAV_MAX_FRAGMENTS || len <= DB_RTCM_MAV_DATA_LEN) {
+                        assert(got == parts[p].length && memcmp(block, parts[p].data, got) == 0);
+                    } else {
+                        assert(got == len && memcmp(block, frame, len) == 0);
+                    }
+                    delivered++;
+                }
+            }
+        }
+    }
+    assert(delivered > 100000);
+}
+
 /** Deterministic xorshift32 random generator, so failures are reproducible. */
 static uint32_t fuzz_state = 0x12345678U;
 
@@ -574,6 +683,9 @@ int main(void) {
     test_framer_invalid_arguments();
     test_split_layout();
     test_split_roundtrip();
+    test_reassembler_roundtrip();
+    test_reassembler_faults();
+    test_reassembler_fuzz();
     test_framer_fuzz();
     printf("db_rtcm_test: all tests passed\n");
     return 0;

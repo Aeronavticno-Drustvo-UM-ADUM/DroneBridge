@@ -23,6 +23,8 @@
 #include <esp_wifi_types_generic.h>
 #include <string.h>
 #include <lwip/sockets.h>
+#include <soc/soc_caps.h>
+#include <soc/uart_pins.h>
 
 #define TAG "DB_PARAM"
 #define DB_PARAM_PRINT_LINE_BUFFER_SIZE 128U
@@ -436,6 +438,76 @@ db_parameter_t db_param_espnow_air2air = {
         }
 };
 
+#ifdef CONFIG_DB_RTCM_UART
+#define DB_DEFAULT_RTCM_EN true     // builds made for an RTK GNSS receiver enable the output by default
+#else
+#define DB_DEFAULT_RTCM_EN false
+#endif
+
+/**
+ * Enables the RTK GPS output: GPS_RTCM_DATA (#233) from a ground unit is sent as raw RTCM to a second UART (UART0)
+ * instead of the flight controller. Only has an effect in builds with CONFIG_DB_RTCM_UART.
+ */
+db_parameter_t db_param_rtcm_en = {
+        .db_name = "rtcm_en",
+        .type = UINT8,
+        .mav_t = {
+                .param_name = "RTCM_EN",
+                .param_index = 18,
+                .param_type = MAV_PARAM_TYPE_UINT8,
+        },
+        .value = {
+                .db_param_u8 = {
+                        .value = DB_DEFAULT_RTCM_EN,
+                        .default_value = DB_DEFAULT_RTCM_EN,
+                        .min = false,
+                        .max = true,
+                }
+        }
+};
+
+/**
+ * TX GPIO of the RTK GPS output UART (UART0). Default: the chip's default UART0 TX pin (ESP32-C6: 16, ESP32-C3: 21).
+ */
+db_parameter_t db_param_rtcm_gpio_tx = {
+        .db_name = "rtcm_gpio_tx",
+        .type = UINT8,
+        .mav_t = {
+                .param_name = "RTCM_TX_PIN",
+                .param_index = 19,
+                .param_type = MAV_PARAM_TYPE_UINT8,
+        },
+        .value = {
+                .db_param_u8 = {
+                        .value = U0TXD_GPIO_NUM,
+                        .default_value = U0TXD_GPIO_NUM,
+                        .min = 0,
+                        .max = SOC_GPIO_OUT_RANGE_MAX,
+                }
+        }
+};
+
+/**
+ * Baud rate of the RTK GPS output UART. Must match the RTCM input port of the GNSS receiver (e.g. F9P UART2).
+ */
+db_parameter_t db_param_rtcm_baud = {
+        .db_name = "rtcm_baud",
+        .type = INT32,
+        .mav_t = {
+                .param_name = "RTCM_BAUD",
+                .param_index = 20,
+                .param_type = MAV_PARAM_TYPE_INT32,
+        },
+        .value = {
+                .db_param_i32 = {
+                        .value = 115200,
+                        .default_value = 115200,
+                        .min = 1200,
+                        .max = 5000000,
+                }
+        }
+};
+
 /**
  * Array containing all references to the DB parameters assigned with db_param_init_parameters()
  */
@@ -546,7 +618,10 @@ void db_param_init_parameters() {
             &db_param_dis_radio_armed,
             &db_param_udp_client_port,
             &db_param_rssi_dbm,
-            &db_param_espnow_air2air
+            &db_param_espnow_air2air,
+            &db_param_rtcm_en,
+            &db_param_rtcm_gpio_tx,
+            &db_param_rtcm_baud
     };
     memcpy(db_params, db_params_l, sizeof(db_params_l));
 }

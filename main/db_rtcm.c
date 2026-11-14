@@ -356,3 +356,83 @@ uint8_t db_rtcm_mav_split(const uint8_t *frame, uint16_t frame_length, uint8_t *
     }
     return count;
 }
+
+/**
+ * Resets the re-assembler: drops any partially received block and clears the statistics.
+ *
+ * @param reassembler Re-assembler to initialize. Ignored if NULL.
+ */
+void db_rtcm_mav_reassembler_init(db_rtcm_mav_reassembler_t *reassembler) {
+    if (reassembler != NULL) {
+        memset(reassembler, 0, sizeof(*reassembler));
+    }
+}
+
+/**
+ * Adds the content of one GPS_RTCM_DATA message (same rules as ArduPilot):
+ *  - flags bit 0 clear: the data is complete as it is and is returned directly
+ *  - flags bit 0 set: bits 1-2 fragment id, bits 3-7 sequence id. A fragment shorter than 180 bytes ends its block,
+ *    four full fragments also complete a block. A fragment of another sequence or a repeated fragment id drops the
+ *    partially assembled block, so a lost fragment never produces a corrupted block.
+ *
+ * @param reassembler Re-assembler state
+ * @param flags GPS_RTCM_DATA.flags
+ * @param data GPS_RTCM_DATA.data
+ * @param length GPS_RTCM_DATA.len, values above 180 are rejected
+ * @param out_block Receives a pointer to the complete data: 'data' itself for unfragmented messages, otherwise the
+ *                  re-assembler's buffer (valid until the next call)
+ * @return Length of the completed data, 0 if nothing is complete yet or the input was invalid
+ */
+uint16_t db_rtcm_mav_reassembler_add(db_rtcm_mav_reassembler_t *reassembler, uint8_t flags, const uint8_t *data,
+                                     uint8_t length, const uint8_t **out_block) {
+    if (reassembler == NULL || out_block == NULL || (data == NULL && length > 0)) {
+        return 0;
+    }
+    if (length > DB_RTCM_MAV_DATA_LEN) {
+        reassembler->invalid++;
+        return 0;
+    }
+    if ((flags & 0x01U) == 0) {
+        if (length == 0) {
+            return 0;
+        }
+        reassembler->blocks++;
+        *out_block = data;
+        return length;
+    }
+    const uint8_t fragment = (uint8_t) ((flags >> 1) & 0x03U);
+    const uint8_t sequence = (uint8_t) ((flags >> 3) & DB_RTCM_MAV_SEQUENCE_MASK);
+    if (reassembler->received != 0 &&
+        (reassembler->sequence != sequence || (reassembler->received & (1U << fragment)) != 0)) {
+        // conflicting fragment: the previous block can no longer be completed
+        for (uint8_t bits = reassembler->received; bits != 0; bits = (uint8_t) (bits & (bits - 1U))) {
+            reassembler->fragments_discarded++;
+        }
+        reassembler->received = 0;
+        reassembler->count = 0;
+    }
+    reassembler->sequence = sequence;
+    reassembler->received = (uint8_t) (reassembler->received | (1U << fragment));
+    const uint16_t offset = (uint16_t) (DB_RTCM_MAV_DATA_LEN * fragment);
+    if (length > 0) {
+        memcpy(&reassembler->buffer[offset], data, length);
+    }
+    if (length < DB_RTCM_MAV_DATA_LEN) {
+        reassembler->count = (uint8_t) (fragment + 1U);
+        reassembler->length = (uint16_t) (offset + length);
+    } else if (reassembler->received == 0x0FU) {
+        reassembler->count = DB_RTCM_MAV_MAX_FRAGMENTS;
+        reassembler->length = (uint16_t) (DB_RTCM_MAV_DATA_LEN * DB_RTCM_MAV_MAX_FRAGMENTS);
+    }
+    if (reassembler->count != 0 && reassembler->received == (uint8_t) ((1U << reassembler->count) - 1U)) {
+        reassembler->received = 0;
+        reassembler->count = 0;
+        if (reassembler->length == 0) {
+            return 0;   // an empty block carries nothing
+        }
+        reassembler->blocks++;
+        *out_block = reassembler->buffer;
+        return reassembler->length;
+    }
+    return 0;
+}

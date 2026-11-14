@@ -61,6 +61,18 @@ typedef struct {
  */
 typedef void (*db_rtcm3_frame_cb_t)(const uint8_t *frame, uint16_t frame_length, void *context);
 
+/** State for re-assembling RTCM data blocks from GPS_RTCM_DATA messages (receiver side of db_rtcm_mav_split()). */
+typedef struct {
+    uint8_t buffer[DB_RTCM_MAV_DATA_LEN * DB_RTCM_MAV_MAX_FRAGMENTS];
+    uint16_t length;                // length of the block being assembled, valid once count != 0
+    uint8_t sequence;               // sequence id of the block being assembled
+    uint8_t received;               // bit mask of received fragment ids
+    uint8_t count;                  // number of fragments of the block, 0 while unknown
+    uint32_t blocks;                // statistics: complete blocks returned
+    uint32_t fragments_discarded;   // statistics: fragments dropped because their block could not be completed
+    uint32_t invalid;               // statistics: messages rejected because of an invalid length
+} db_rtcm_mav_reassembler_t;
+
 /** One GPS_RTCM_DATA message worth of RTCM data, produced by db_rtcm_mav_split(). */
 typedef struct {
     uint8_t flags;          // GPS_RTCM_DATA.flags
@@ -147,5 +159,30 @@ void db_rtcm3_framer_on_idle(db_rtcm3_framer_t *framer, db_rtcm3_frame_cb_t call
  */
 uint8_t db_rtcm_mav_split(const uint8_t *frame, uint16_t frame_length, uint8_t *sequence,
                           db_rtcm_mav_part_t parts[DB_RTCM_MAV_MAX_PARTS]);
+
+/**
+ * Resets the re-assembler: drops any partially received block and clears the statistics.
+ *
+ * @param reassembler Re-assembler to initialize. Ignored if NULL.
+ */
+void db_rtcm_mav_reassembler_init(db_rtcm_mav_reassembler_t *reassembler);
+
+/**
+ * Adds the content of one GPS_RTCM_DATA message (same rules as ArduPilot):
+ *  - flags bit 0 clear: the data is complete as it is and is returned directly
+ *  - flags bit 0 set: bits 1-2 fragment id, bits 3-7 sequence id. A fragment shorter than 180 bytes ends its block,
+ *    four full fragments also complete a block. A fragment of another sequence or a repeated fragment id drops the
+ *    partially assembled block, so a lost fragment never produces a corrupted block.
+ *
+ * @param reassembler Re-assembler state
+ * @param flags GPS_RTCM_DATA.flags
+ * @param data GPS_RTCM_DATA.data
+ * @param length GPS_RTCM_DATA.len, values above 180 are rejected
+ * @param out_block Receives a pointer to the complete data: 'data' itself for unfragmented messages, otherwise the
+ *                  re-assembler's buffer (valid until the next call)
+ * @return Length of the completed data, 0 if nothing is complete yet or the input was invalid
+ */
+uint16_t db_rtcm_mav_reassembler_add(db_rtcm_mav_reassembler_t *reassembler, uint8_t flags, const uint8_t *data,
+                                     uint8_t length, const uint8_t **out_block);
 
 #endif // DB_ESP32_DB_RTCM_H
