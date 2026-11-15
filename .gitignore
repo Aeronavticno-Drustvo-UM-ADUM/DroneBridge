@@ -20,3 +20,5 @@ frontend/node_modules
 *.old
 /node_modules
 /build-codex/
+/build_esp32/
+__pycache__/
