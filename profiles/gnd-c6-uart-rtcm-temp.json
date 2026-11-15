@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "name": "gnd-c6-uart-rtcm-temp",
+  "target": "esp32c6",
+  "role": "base",
+  "link_group": "field-link-1",
+  "build": {
+    "board": "generic",
+    "data": "uart",
+    "console": "usb",
+    "rtcm_uart": true,
+    "phy": "lr250k"
+  },
+  "runtime": {
+    "wifi_hostname": "db-gnd-c6-temp",
+    "esp32_mode": 5,
+    "wifi_chan": 6,
+    "wifi_en_gn": 0,
+    "espnow_v2": 1,
+    "espnow_air2air": 0,
+    "baud": 115200,
+    "gpio_tx": 19,
+    "gpio_rx": 20,
+    "gpio_rts": 0,
+    "gpio_cts": 0,
+    "proto": 4,
+    "trans_pack_size": 576,
+    "serial_timeout": 20,
+    "rtcm_en": 1,
+    "rtcm_gpio_rx": 17,
+    "rtcm_gpio_tx": 16,
+    "rtcm_baud": 115200,
+    "mgmt_mode": 1,
+    "mgmt_baud": 115200,
+    "espnow_phy": 1,
+    "monitor_rx_all": 0
+  },
+  "secrets": {
+    "espnow_secret": {
+      "env": "DB_FIELD_LINK_SECRET"
+    },
+    "wifi_pass": {
+      "env": "DB_DEVICE_ADMIN_PASSWORD"
+    }
+  },
+  "identity": {
+    "rover_sysid": 11,
+    "plane_sysid": 21
+  },
+  "notes": "TEMPORARY bench profile: the ESP32-C6 that normally runs air-c6-uart acts as an ESP-NOW GND station. Raw RTCM3 from a base (bench: USB-TTL adapter TX, test/base_emulator.py) -> UART0 RX GPIO17, 115200; GPIO16 stays the UART0 TX pin (unused). Main UART1 TX19/RX20 keeps MAVLink (nothing connected). USB carries log and management (mgmt_mode 1). Same firmware build identity as air-c6-uart. To go back: python tools/dbctl.py flash profiles/air-c6-uart.json --output <air build dir> --port <C6 USB port> --factory-provision-nvs with DB_FIELD_LINK_SECRET and DB_DEVICE_ADMIN_PASSWORD set."
+}

@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "name": "monitor-esp32-uart0",
+  "target": "esp32",
+  "role": "monitor",
+  "link_group": "field-link-1",
+  "build": {
+    "board": "generic",
+    "data": "uart",
+    "console": "uart",
+    "console_pins": [32, 33],
+    "rtcm_uart": false,
+    "phy": "lr250k"
+  },
+  "runtime": {
+    "wifi_hostname": "db-monitor-esp32",
+    "esp32_mode": 5,
+    "wifi_chan": 6,
+    "wifi_en_gn": 0,
+    "espnow_v2": 1,
+    "espnow_air2air": 0,
+    "baud": 460800,
+    "gpio_tx": 1,
+    "gpio_rx": 3,
+    "gpio_rts": 0,
+    "gpio_cts": 0,
+    "proto": 4,
+    "trans_pack_size": 576,
+    "serial_timeout": 5,
+    "rtcm_en": 0,
+    "mgmt_mode": 0,
+    "mgmt_baud": 115200,
+    "espnow_phy": 1,
+    "monitor_rx_all": 1
+  },
+  "secrets": {
+    "espnow_secret": {
+      "env": "DB_FIELD_LINK_SECRET"
+    },
+    "wifi_pass": {
+      "env": "DB_DEVICE_ADMIN_PASSWORD"
+    }
+  },
+  "identity": {
+    "rover_sysid": 11,
+    "plane_sysid": 21
+  },
+  "notes": "Classic ESP32 dev board (no native USB). MAVLink data on UART1 routed to GPIO1/3, the pins of the board's USB-UART bridge, at 460800 baud. The UART0 console (logs, esp-now debug console) is moved to GPIO32/33, leave them unconnected. The ROM boot text still appears on the USB port at reset. Receives AIR and GND traffic (monitor_rx_all) and sends what the computer writes, e.g. robot control, to the air units. No management console: change settings by reflashing with dbflash fresh."
+}

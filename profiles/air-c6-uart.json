@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "name": "air-c6-uart",
+  "target": "esp32c6",
+  "role": "air",
+  "link_group": "field-link-1",
+  "build": {
+    "board": "generic",
+    "data": "uart",
+    "console": "usb",
+    "rtcm_uart": true,
+    "phy": "lr250k"
+  },
+  "runtime": {
+    "wifi_hostname": "db-air",
+    "esp32_mode": 4,
+    "wifi_chan": 6,
+    "wifi_en_gn": 0,
+    "espnow_v2": 1,
+    "espnow_air2air": 1,
+    "baud": 230400,
+    "gpio_tx": 19,
+    "gpio_rx": 20,
+    "gpio_rts": 0,
+    "gpio_cts": 0,
+    "proto": 4,
+    "trans_pack_size": 200,
+    "serial_timeout": 5,
+    "rtcm_en": 1,
+    "rtcm_gpio_tx": 16,
+    "rtcm_baud": 115200,
+    "mgmt_mode": 1,
+    "mgmt_baud": 115200,
+    "espnow_phy": 1,
+    "monitor_rx_all": 0
+  },
+  "secrets": {
+    "espnow_secret": {
+      "env": "DB_FIELD_LINK_SECRET"
+    },
+    "wifi_pass": {
+      "env": "DB_DEVICE_ADMIN_PASSWORD"
+    }
+  },
+  "identity": {
+    "rover_sysid": 11,
+    "plane_sysid": 21
+  },
+  "notes": "UART1 TX19/RX20 to flight-controller MAVLink. UART0 TX16 to GNSS rover RTCM input. USB console for management. Identity fields document external devices. AIR-to-AIR reception enabled for rover/plane MAVLink traffic; verify source and destination IDs at the consumer."
+}
