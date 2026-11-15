@@ -48,8 +48,11 @@ extern fmav_status_t fmav_status_radio; // transmit sequence state for generated
 
 int open_serial_socket();
 void write_to_serial(const uint8_t data_buffer[], unsigned int data_length);
-/** Validate and deliver a self-contained v2 correction bundle; called only for GND-to-AIR MAVLink traffic. */
-void db_handle_rtcm_bundle(const uint8_t *bundle, size_t length);
+/** Poll the independent UART0 correction stream without consuming main-port MAVLink. */
+void db_read_dedicated_rtcm(int *tcp_clients, udp_conn_list_t *udp_conns);
+
+/** Validate and deliver every bundle of a received v2 RTCM packet; called only for GND-to-AIR MAVLink traffic. */
+void db_handle_rtcm_bundle(const uint8_t *packet, size_t length);
 void db_parse_msp_ltm(int tcp_clients[], udp_conn_list_t *udp_connection, uint8_t msp_message_buffer[],
                       unsigned int *serial_read_bytes,
                       msp_ltm_port_t *db_msp_ltm_port);

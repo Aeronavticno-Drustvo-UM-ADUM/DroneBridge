@@ -45,6 +45,12 @@ rtk = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(rtk)
 
 EPOCH = [(1005, 19), (1074, 150), (1084, 130), (1094, 150), (1124, 170), (1230, 6)]  # typical F9P base epoch
+# Many satellites in view with full MSM7 messages for GPS/GLONASS/Galileo/BeiDou: about 1.7 KB per epoch
+HEAVY_EPOCH = [(1005, 19), (1077, 420), (1087, 360), (1097, 420), (1127, 470), (1230, 6)]
+# The field base of 12 Nov 2026 (gpespy log): 40 satellites, 713 B per epoch on the wire, 3 epochs per second
+REAL_EPOCH = [(1005, 19), (1074, 154), (1084, 167), (1094, 152), (1124, 181), (1230, 4)]
+REAL_EPOCH_PERIOD_S = 1.0 / 3.0
+UART_BYTES_PER_S = 11520.0  # 115200 baud, 8N1
 
 
 class FrameFactory:
@@ -73,6 +79,18 @@ class FrameFactory:
         :return: One typical base epoch (1005, four MSM4 messages, 1230) as unique frames
         """
         return [self.make(t, n) for t, n in EPOCH]
+
+    def real_epoch(self) -> list:
+        """
+        :return: One epoch of the field base (1005, four MSM4 messages, 1230, 713 B) as unique frames
+        """
+        return [self.make(t, n) for t, n in REAL_EPOCH]
+
+    def heavy_epoch(self) -> list:
+        """
+        :return: One large MSM7 base epoch (1005, four MSM7 messages, 1230) as unique frames
+        """
+        return [self.make(t, n) for t, n in HEAVY_EPOCH]
 
 
 class Ledger:
@@ -380,6 +398,45 @@ def sc_baseline(w, led, fac, rng, duration=30):
         time.sleep(1.0)
 
 
+def sc_heavy(w, led, fac, rng, duration=30):
+    """Large base: one MSM7 epoch (about 1.7 KB in 6 messages) per second, written back to back."""
+    for _ in range(duration):
+        e = fac.heavy_epoch()
+        led.add_sent("heavy_epoch", e)
+        w.write(b"".join(e))
+        time.sleep(1.0)
+
+
+def send_real_epochs(w, led, fac, name, duration, rng=None, junk_chance=0.0):
+    """
+    Sends field-base epochs 3 times per second. Every frame is written on its own and followed by the time it
+    needs on a 115200 baud UART, so the ground unit sees the same timing as from the real base.
+
+    :param name: Scenario name in the ledger
+    :param duration: Seconds to run
+    :param rng: Random generator, needed when junk_chance > 0
+    :param junk_chance: Chance per frame to put junk bytes in front of it
+    """
+    start = time.monotonic()
+    n = 0
+    while time.monotonic() - start < duration:
+        e = fac.real_epoch()
+        led.add_sent(name, e)
+        for f in e:
+            out = (junk(rng, fac) if rng and rng.random() < junk_chance else b"") + f
+            w.write(out)
+            time.sleep(len(out) / UART_BYTES_PER_S)
+        n += 1
+        delay = start + n * REAL_EPOCH_PERIOD_S - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+
+
+def sc_realbase(w, led, fac, rng, duration=30):
+    """Field base: 713 B epochs, 3 per second, paced like a 115200 baud UART."""
+    send_real_epochs(w, led, fac, "real_base", duration)
+
+
 def sc_trickle(w, led, fac, rng, frames=40):
     """Frames written in 1-25 byte pieces with random pauses of 0-45 ms, often longer than the 20 ms timeout."""
     for _ in range(frames):
@@ -483,18 +540,8 @@ def sc_air_reset(w, led, fac, rng, watcher, duration=25, reset_at=6):
 
 
 def sc_soak(w, led, fac, rng, duration):
-    """Long run: one epoch per second with light junk."""
-    for _ in range(duration):
-        out = b""
-        sent = []
-        for f in fac.epoch():
-            if rng.random() < 0.1:
-                out += junk(rng, fac)
-            out += f
-            sent.append(f)
-        led.add_sent("soak", sent)
-        w.write(out)
-        time.sleep(1.0)
+    """Long run with the field base timing (3 epochs per second, 115200 baud pacing) and light junk."""
+    send_real_epochs(w, led, fac, "soak", duration, rng=rng, junk_chance=0.1)
 
 
 def main() -> int:
@@ -533,6 +580,8 @@ def main() -> int:
     time.sleep(1.0)
 
     plan = [("baseline", lambda: sc_baseline(w, led, fac, rng)),
+            ("realbase", lambda: sc_realbase(w, led, fac, rng)),
+            ("heavy", lambda: sc_heavy(w, led, fac, rng)),
             ("trickle", lambda: sc_trickle(w, led, fac, rng)),
             ("garbage", lambda: sc_garbage(w, led, fac, rng)),
             ("flood", lambda: sc_flood(w, led, fac, rng)),

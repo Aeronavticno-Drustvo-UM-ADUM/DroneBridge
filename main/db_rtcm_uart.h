@@ -46,6 +46,10 @@ esp_err_t db_rtcm_uart_init(void);
  * @return true if the RTK GPS output is running. GPS_RTCM_DATA must then not be forwarded to the flight controller.
  */
 bool db_rtcm_uart_is_active(void);
+/** True when the GND unit owns UART0 as an independent raw RTCM input. */
+bool db_rtcm_uart_input_active(void);
+/** Read the dedicated GND RTCM UART without blocking; returns zero when idle or inactive. */
+int db_rtcm_uart_read(uint8_t *data, size_t capacity);
 
 /** Validate and write one complete RTCM3 frame atomically with respect to the UART queue; false means dropped. */
 bool db_rtcm_uart_write_frame(const uint8_t *frame, size_t length);

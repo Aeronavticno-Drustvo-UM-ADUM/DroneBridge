@@ -34,6 +34,7 @@
 #include "db_esp_now.h"
 
 #include <db_parameters.h>
+#include "db_diagnostics.h"
 
 #include "globals.h"
 #include "main.h"
@@ -50,6 +51,16 @@ static db_esp_now_clients_list_t *db_esp_now_clients_list; // Local list of know
 // Owned by the ESP-NOW task; large wire/scratch buffers are never placed on the callback stack.
 static uint32_t s_sequence;
 static bool s_v2;
+static atomic_uchar s_phy_requested;
+static atomic_int s_phy_applied;
+static atomic_int s_phy_error;
+
+/** Report the PHY request captured at radio initialization. */
+uint8_t db_espnow_phy_requested(void) { return atomic_load(&s_phy_requested); }
+/** Report only an API-confirmed PHY profile; zero does not claim a specific SDK default rate. */
+int db_espnow_phy_applied(void) { return atomic_load(&s_phy_applied); }
+/** Expose PHY configuration failure without hiding it behind the requested setting. */
+esp_err_t db_espnow_phy_error(void) { return atomic_load(&s_phy_error); }
 static uint8_t s_wire[DB_ESPNOW_V2_MAX];
 static uint8_t s_plain[DB_ESPNOW_V2_PAYLOAD_MAX + 2U];
 static atomic_bool s_send_complete;
@@ -76,20 +87,26 @@ bool db_espnow_queue_rtcm(const uint8_t *bundle, size_t length) {
     if (!s_v2 || DB_PARAM_RADIO_MODE != DB_WIFI_MODE_ESPNOW_GND || bundle == NULL || length == 0 ||
         length > DB_ESPNOW_V2_PAYLOAD_MAX || db_espnow_send_queue == NULL) {
         atomic_fetch_add(&s_rtcm_dropped, 1);
+        db_diag_record(DB_DIAG_RADIO_QUEUE_DROP, length);
         return false;
     }
     db_espnow_queue_event_t event = {.data_len = (uint16_t) length, .packet_type = DB_ESP_NOW_PACKET_TYPE_RTCM};
     event.data = malloc(length);
     if (event.data == NULL) {
         atomic_fetch_add(&s_rtcm_dropped, 1);
+        db_diag_record(DB_DIAG_RADIO_QUEUE_DROP, length);
         return false;
     }
     memcpy(event.data, bundle, length);
-    if (xQueueSend(db_espnow_send_queue, &event, 0) != pdTRUE) {
+    // Called by the control task only. A short wait rides out a full queue while the radio sends; the serial input
+    // keeps buffering meanwhile. Never called from the ESP-NOW task itself, which must not block on its own queue.
+    if (xQueueSend(db_espnow_send_queue, &event, pdMS_TO_TICKS(DB_ESPNOW_RTCM_ENQUEUE_WAIT_MS)) != pdTRUE) {
         free(event.data);
         atomic_fetch_add(&s_rtcm_dropped, 1);
+        db_diag_record(DB_DIAG_RADIO_QUEUE_DROP, length);
         return false;
     }
+    db_diag_record(DB_DIAG_RADIO_QUEUED, length);
     atomic_fetch_add(&s_rtcm_queued, 1);
     return true;
 }
@@ -118,7 +135,7 @@ static void db_espnow_log_stats(void) {
  */
 static bool db_espnow_origin_is_allowed(const uint8_t origin) {
     if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND) {
-        return origin == DB_ESPNOW_ORIGIN_AIR;
+        return origin == DB_ESPNOW_ORIGIN_AIR || (DB_PARAM_MONITOR_RX_ALL && origin == DB_ESPNOW_ORIGIN_GND);
     }
     if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR) {
         return origin == DB_ESPNOW_ORIGIN_GND ||
@@ -194,10 +211,12 @@ static bool db_espnow_send_event(const db_espnow_queue_event_t *event) {
                                                origin, (uint8_t) event->packet_type, s_sequence, iv,
                                                event->data, event->data_len, s_wire, sizeof(s_wire));
     if (length == 0 || esp_now_send(BROADCAST_MAC, s_wire, length) != ESP_OK) {
+        db_diag_record(DB_DIAG_RADIO_SUBMIT_FAIL, length);
         atomic_fetch_add(&s_tx_failed, 1);
         if (event->packet_type == DB_ESP_NOW_PACKET_TYPE_RTCM) atomic_fetch_add(&s_rtcm_dropped, 1);
         return false;
     }
+    db_diag_record(DB_DIAG_RADIO_SUBMITTED, length);
     s_sequence++;
     if (length > s_tx_max) s_tx_max = (uint16_t) length;
     if (event->packet_type == DB_ESP_NOW_PACKET_TYPE_RTCM) s_rtcm_submitted++;
@@ -266,10 +285,12 @@ void db_espnow_process_rcv_data(uint8_t *data, uint16_t data_len, uint8_t *src_a
     if (src_addr == NULL || !db_espnow_wire_decode(&aes, data, data_len, &info, s_plain, sizeof(s_plain)) ||
         (info.format == DB_ESPNOW_WIRE_V2 && !s_v2) || !db_espnow_origin_is_allowed(info.origin)) {
         atomic_fetch_add(&s_rx_rejected, 1);
+        db_diag_record(DB_DIAG_RADIO_RX_REJECTED, 0);
         return;
     }
     const uint8_t origin = info.origin;
     const uint8_t *payload = s_plain + info.length_bytes;
+    db_diag_record(DB_DIAG_RADIO_RX_ACCEPTED, data_len);
     if (data_len > s_rx_max) s_rx_max = data_len;
 
     /* Check if we know that peer already */
@@ -308,6 +329,7 @@ void db_espnow_process_rcv_data(uint8_t *data, uint16_t data_len, uint8_t *src_a
         db_uart_evt.data = malloc(db_uart_evt.data_len);
         if (db_uart_evt.data == NULL) {
             atomic_fetch_add(&s_rx_queue_dropped, 1);
+            db_diag_record(DB_DIAG_RADIO_QUEUE_DROP, 0);
             return;
         }
         memcpy(db_uart_evt.data, payload, db_uart_evt.data_len);
@@ -316,6 +338,7 @@ void db_espnow_process_rcv_data(uint8_t *data, uint16_t data_len, uint8_t *src_a
         db_uart_evt.origin = origin;
         if (xQueueSend(db_uart_write_queue, &db_uart_evt, 0) != pdTRUE) {
             atomic_fetch_add(&s_rx_queue_dropped, 1);
+            db_diag_record(DB_DIAG_RADIO_QUEUE_DROP, 0);
             free(db_uart_evt.data);
         } else {
             if (info.type == DB_ESP_NOW_PACKET_TYPE_RTCM) s_rtcm_received++;
@@ -331,6 +354,7 @@ void db_espnow_process_rcv_data(uint8_t *data, uint16_t data_len, uint8_t *src_a
         ESP_LOGD(TAG, "Received internal telemetry frame containing %i entries", clients->size);
         if (clients->size > DB_ESPNOW_MAX_BROADCAST_PEERS) {
             atomic_fetch_add(&s_rx_rejected, 1);
+            db_diag_record(DB_DIAG_RADIO_RX_REJECTED, 0);
             return;
         }
         for (int i = 0; i < clients->size; i++) {
@@ -345,7 +369,7 @@ void db_espnow_process_rcv_data(uint8_t *data, uint16_t data_len, uint8_t *src_a
                 // keep on looking for our MAC
             }
         }
-    } else {
+    } else if (info.type != DB_ESP_NOW_PACKET_TYPE_INTERNAL_TELEMETRY) {
         ESP_LOGW(TAG, "Received unknown DroneBridge for ESP32 ESP-NOW packet type");
     }
 }
@@ -353,6 +377,7 @@ void db_espnow_process_rcv_data(uint8_t *data, uint16_t data_len, uint8_t *src_a
 /** Record send completion without placing it behind RX traffic or blocking the high-priority Wi-Fi callback. */
 static void db_espnow_send_callback(const uint8_t *mac_addr, esp_now_send_status_t status) {
     (void) mac_addr;
+    db_diag_record(status == ESP_NOW_SEND_SUCCESS ? DB_DIAG_RADIO_TX_OK : DB_DIAG_RADIO_TX_FAIL, 0);
     if (status != ESP_NOW_SEND_SUCCESS) atomic_fetch_add(&s_tx_failed, 1);
     atomic_store(&s_send_complete, true);
 }
@@ -369,12 +394,14 @@ static void db_espnow_receive_callback(const esp_now_recv_info_t *recv_info, con
     if (recv_info == NULL || len <= 0 || !db_espnow_wire_inspect(data, (size_t) len, &info) ||
         (info.format == DB_ESPNOW_WIRE_V2 && !s_v2)) {
         atomic_fetch_add(&s_rx_rejected, 1);
+        db_diag_record(DB_DIAG_RADIO_RX_REJECTED, 0);
         return;
     }
     uint8_t *src_addr = recv_info->src_addr;
     uint8_t *des_addr = recv_info->des_addr;
     if (src_addr == NULL || des_addr == NULL) {
         atomic_fetch_add(&s_rx_rejected, 1);
+        db_diag_record(DB_DIAG_RADIO_RX_REJECTED, 0);
         return;
     }
 
@@ -394,6 +421,7 @@ static void db_espnow_receive_callback(const esp_now_recv_info_t *recv_info, con
     recv_cb->data = malloc(len);
     if (recv_cb->data == NULL) {
         atomic_fetch_add(&s_rx_queue_dropped, 1);
+        db_diag_record(DB_DIAG_RADIO_QUEUE_DROP, 0);
         return;
     }
     memcpy(recv_cb->data, data, len);
@@ -407,6 +435,7 @@ static void db_espnow_receive_callback(const esp_now_recv_info_t *recv_info, con
 #endif
     if (db_espnow_send_recv_callback_queue == NULL || xQueueSend(db_espnow_send_recv_callback_queue, &evt, 0) != pdTRUE) {
         atomic_fetch_add(&s_rx_queue_dropped, 1);
+        db_diag_record(DB_DIAG_RADIO_QUEUE_DROP, 0);
         free(recv_cb->data);
     }
 }
@@ -475,7 +504,7 @@ esp_err_t db_espnow_init() {
     }
 
     /* Init Queues for communication with control task */
-    db_espnow_send_queue = xQueueCreate(ESPNOW_QUEUE_SIZE, sizeof(db_espnow_queue_event_t));
+    db_espnow_send_queue = xQueueCreate(DB_ESPNOW_SEND_QUEUE_SIZE, sizeof(db_espnow_queue_event_t));
     db_uart_write_queue = xQueueCreate(ESPNOW_QUEUE_SIZE, sizeof(db_espnow_uart_queue_event_t));
     if (db_espnow_send_queue == NULL) {
         ESP_LOGE(TAG, "Create db_espnow_send_queue mutex fail");
@@ -504,6 +533,20 @@ esp_err_t db_espnow_init() {
     esp_now_peer_info_t peer = {0};
     memcpy(peer.peer_addr, BROADCAST_MAC, 6);
     if (!esp_now_is_peer_exist(BROADCAST_MAC)) ESP_ERROR_CHECK(esp_now_add_peer(&peer));
+
+    s_phy_requested = DB_PARAM_ESPNOW_PHY;
+    if (s_phy_requested) {
+        s_phy_applied = -1;
+        esp_now_rate_config_t rate = {.phymode = WIFI_PHY_MODE_LR,
+            .rate = s_phy_requested == 1 ? WIFI_PHY_RATE_LORA_250K : WIFI_PHY_RATE_LORA_500K};
+        s_phy_error = esp_now_set_peer_rate_config(BROADCAST_MAC, &rate);
+        s_phy_applied = s_phy_error == ESP_OK ? s_phy_requested : -1;
+        if (s_phy_error != ESP_OK) {
+            ESP_LOGE(TAG, "Explicit ESP-NOW PHY profile %u failed: %s; radio start aborted", s_phy_requested, esp_err_to_name(s_phy_error));
+            return s_phy_error;
+        }
+        ESP_LOGI(TAG, "Explicit ESP-NOW LR PHY applied: %u kbit/s", s_phy_requested == 1 ? 250U : 500U);
+    }
 
     /* Limit payload size to the max we can do */
     if (DB_PARAM_SERIAL_PACK_SIZE > db_espnow_payload_max() || DB_PARAM_SERIAL_PACK_SIZE < 1) {

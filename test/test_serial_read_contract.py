@@ -37,9 +37,25 @@ class SerialReadContract(unittest.TestCase):
 typedef unsigned int uint;
 #define UART_NUM 1
 #define TAG "TEST"
-static unsigned logs, calls;
+static unsigned logs, calls, diag_errors, diag_rx;
 static int driver_result;
 #define ESP_LOGW(...) ((void)++logs)
+#define pdTRUE 1
+typedef enum { UART_DATA, UART_FIFO_OVF, UART_BUFFER_FULL, UART_FRAME_ERR, UART_PARITY_ERR } uart_event_type_t;
+typedef struct { uart_event_type_t type; size_t size; } uart_event_t;
+typedef enum { DB_DIAG_SERIAL_RX, DB_DIAG_SERIAL_ERROR } db_diag_stage_t;
+static void *s_uart_events;
+/* Count diagnostics so the test can check that errors and data are both recorded. */
+static void db_diag_record(db_diag_stage_t stage, uint32_t bytes) {
+    (void)bytes;
+    if (stage == DB_DIAG_SERIAL_ERROR) diag_errors++;
+    else diag_rx++;
+}
+/* No UART event queue exists on the host; never reports an event. */
+static int xQueueReceive(void *queue, void *item, int timeout) {
+    (void)queue; (void)item; (void)timeout;
+    return 0;
+}
 /* Return injected status without writing outside the supplied buffer. */
 static int fake_read(void *buffer, size_t length) {
     assert(buffer != NULL && length > 0);
@@ -81,6 +97,8 @@ int main(void) {
         assert(db_read_serial(buffer, sizeof(buffer)) == 0);
     }
     assert(logs > 0 && logs < 100);
+    assert(diag_errors == 1005 && diag_rx == sizeof(buffer));
+    (void)s_uart_events;
     return 0;
 }
 '''

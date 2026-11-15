@@ -44,6 +44,7 @@
 #include "db_serial.h"
 #include "db_esp_now.h"
 #include "db_espnow_mavlink_parser.h"
+#include "db_diagnostics.h"
 
 #define TAG "DB_CONTROL"
 
@@ -218,8 +219,10 @@ void db_send_to_all_espnow(uint8_t data[], const uint16_t *data_length) {
     evt.packet_type = DB_ESP_NOW_PACKET_TYPE_DATA;
     if (xQueueSend(db_espnow_send_queue, &evt, ESPNOW_MAXDELAY) != pdTRUE) {
         ESP_LOGW(TAG, "Send to db_espnow_send_queue queue fail");
+        db_diag_record(DB_DIAG_RADIO_QUEUE_DROP, *data_length);
         free(evt.data);
     } else {
+        db_diag_record(DB_DIAG_RADIO_QUEUED, *data_length);
         // all good
     }
 }
@@ -475,6 +478,7 @@ bool remove_from_known_udp_clients(udp_conn_list_t *n_udp_conn_list, struct db_u
 void read_process_serial_link(int *tcp_clients, uint *transparent_buff_pos, uint *msp_ltm_buff_pos,
                               uint8_t *msp_message_buffer,
                               uint8_t *serial_buffer, msp_ltm_port_t *db_msp_ltm_port) {
+    db_read_dedicated_rtcm(tcp_clients, udp_conn_list);
     switch (DB_PARAM_SERIAL_PROTO) {
         case 0:
         case 2:
@@ -533,7 +537,7 @@ _Noreturn void control_module_esp_now() {
         if (db_uart_write_queue != NULL && xQueueReceive(db_uart_write_queue, &db_espnow_uart_evt, 1) == pdTRUE) {
             if (db_espnow_uart_evt.packet_type == DB_ESP_NOW_PACKET_TYPE_RTCM) {
                 if (DB_PARAM_SERIAL_PROTO == DB_SERIAL_PROTOCOL_MAVLINK &&
-                    DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR &&
+                    (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR || DB_PARAM_MONITOR_RX_ALL) &&
                     db_espnow_uart_evt.origin == DB_ESPNOW_ORIGIN_GND) {
                     db_handle_rtcm_bundle(db_espnow_uart_evt.data, db_espnow_uart_evt.data_len);
                 }
@@ -561,8 +565,10 @@ _Noreturn void control_module_esp_now() {
                     }
                     db_parse_mavlink_from_radio(NULL, NULL, db_espnow_uart_evt.data, db_espnow_uart_evt.data_len,
                                                  espnow_parser,
-                                                 DB_PARAM_RADIO_MODE != DB_WIFI_MODE_ESPNOW_AIR ||
-                                                 db_espnow_uart_evt.origin != DB_ESPNOW_ORIGIN_AIR);
+                                                 (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR &&
+                                                  db_espnow_uart_evt.origin == DB_ESPNOW_ORIGIN_GND) ||
+                                                 (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND &&
+                                                  db_espnow_uart_evt.origin == DB_ESPNOW_ORIGIN_AIR));
                 }
             } else {
                 // no parsing with any other protocol - transparent here - just pass through

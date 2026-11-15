@@ -157,7 +157,7 @@ function toJSONString(form) {
 		let name = element.name;
 		let value = element.value;
 		// parse numbers as numbers except for the SSID and the password fields
-		if (!isNaN(Number(value)) && (name.localeCompare("wifi_ssid") !== 0) && (name.localeCompare("wifi_pass") !== 0)) {
+		if (element.type === "number" || element.tagName === "SELECT") {
 			if (name) {
 				obj[name] = parseInt(value)
 			}
@@ -279,6 +279,8 @@ async function get_system_info() {
 			" - esp-idf " + json_data["idf_version"] + " - " + get_esp_chip_model_str(json_data["esp_chip_model"])
 		document.getElementById("esp_mac").innerHTML = json_data["esp_mac"]
 		serial_via_JTAG = json_data["serial_via_JTAG"];
+		document.getElementById("mgmt_uart").max = Number(json_data["uart_count"]) - 1;
+		document.querySelector('#mgmt_mode option[value="1"]').disabled = !Number(json_data["mgmt_usb_supported"]);
 		// set external antenna option visible based on info if RF switch is available on the board
 		if (parseInt(json_data["has_rf_switch"]) === 1) {
 			document.getElementById("ant_use_ext_div").style.display = "block";

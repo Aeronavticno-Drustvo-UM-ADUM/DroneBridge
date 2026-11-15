@@ -48,6 +48,8 @@
 #include "db_rtcm_uart.h"
 #include "db_rtcm_bundle.h"
 #include "db_esp_now.h"
+#include "db_diagnostics.h"
+#include "db_pvt.h"
 
 #define TAG "DB_SERIAL"
 
@@ -60,6 +62,7 @@ static uint ltm_frames_in_buffer = 0;
 static uint ltm_frames_in_buffer_pnt = 0;
 
 static fmav_message_t msg;
+static QueueHandle_t s_uart_events;
 
 // global parser variables used by timers and mavlink parser functions
 fmav_status_t fmav_status_serial;    // fmav parser status struct for parser handling serial interface
@@ -99,7 +102,7 @@ esp_err_t open_uart_serial_socket() {
     ESP_ERROR_CHECK(uart_set_pin(UART_NUM, DB_PARAM_GPIO_TX, DB_PARAM_GPIO_RX,
                                  flow_control ? DB_PARAM_GPIO_RTS : UART_PIN_NO_CHANGE,
                                  flow_control ? DB_PARAM_GPIO_CTS : UART_PIN_NO_CHANGE));
-    return uart_driver_install(UART_NUM, 1024, 0, 10, NULL, 0);
+    return uart_driver_install(UART_NUM, 4096, 0, 16, &s_uart_events, 0);
 }
 
 /**
@@ -180,6 +183,11 @@ int db_read_serial(uint8_t *uart_read_buf, uint length) {
     const int bytes_read = usb_serial_jtag_read_bytes(uart_read_buf, length, 0);
 #else
     // UART based serial socket for communication with FC or GCS via FTDI - configured by pins in the web interface
+    uart_event_t event;
+    for (unsigned i = 0; s_uart_events && i < 16 && xQueueReceive(s_uart_events, &event, 0) == pdTRUE; i++) {
+        if (event.type == UART_FIFO_OVF || event.type == UART_BUFFER_FULL ||
+            event.type == UART_FRAME_ERR || event.type == UART_PARITY_ERR) db_diag_record(DB_DIAG_SERIAL_ERROR, event.size);
+    }
     const int bytes_read = uart_read_bytes(UART_NUM, uart_read_buf, length, 0);
 #endif
     if (bytes_read < 0 || (uint) bytes_read > length) {
@@ -190,8 +198,10 @@ int db_read_serial(uint8_t *uart_read_buf, uint length) {
             ESP_LOGW(TAG, "Serial read returned invalid count %d (errors=%lu)", bytes_read,
                      (unsigned long) read_errors);
         }
+        db_diag_record(DB_DIAG_SERIAL_ERROR, 0);
         return 0;
     }
+    if (bytes_read > 0) db_diag_record(DB_DIAG_SERIAL_RX, bytes_read);
     return bytes_read;
 }
 
@@ -293,6 +303,13 @@ void db_parse_mavlink_from_radio(int *tcp_clients, udp_conn_list_t *udp_conns, u
     for (int i = 0; i < bytes_read; ++i) {
         fmav_result_t result = {0};
         if (fmav_parse_and_check_to_frame_buf(&result, parser->frame_buf, &parser->status, buffer[i])) {
+            db_diag_record(result.res == FASTMAVLINK_PARSE_RESULT_OK ? DB_DIAG_RADIO_MAV_VALID :
+                result.res == FASTMAVLINK_PARSE_RESULT_MSGID_UNKNOWN ? DB_DIAG_RADIO_MAV_UNKNOWN : DB_DIAG_RADIO_MAV_INVALID, result.frame_len);
+            if (result.msgid == 13000) {
+                db_diag_record(DB_DIAG_PVT_SEEN, result.frame_len);
+                if (result.res == FASTMAVLINK_PARSE_RESULT_OK || db_pvt_frame_valid(parser->frame_buf, result.frame_len))
+                    db_diag_record(DB_DIAG_PVT_VALID, result.frame_len);
+            }
             if (result.msgid == FASTMAVLINK_MSG_ID_GPS_RTCM_DATA && db_rtcm_uart_is_active()) {
                 // RTK corrections go to the GNSS receiver on the RTK GPS output UART and never to the flight
                 // controller. Only corrections from a ground unit / GCS are used; another AIR unit's #233 is dropped.
@@ -417,8 +434,25 @@ void db_read_serial_parse_mavlink(int *tcp_clients, udp_conn_list_t *udp_conns, 
         fmav_result_t result = {0};
 
         if (fmav_parse_and_check_to_frame_buf(&result, mav_parser_rx_buf, &fmav_status_serial, uart_read_buf[i])) {
+            db_diag_record(result.res == FASTMAVLINK_PARSE_RESULT_OK ? DB_DIAG_MAV_VALID :
+                result.res == FASTMAVLINK_PARSE_RESULT_MSGID_UNKNOWN ? DB_DIAG_MAV_UNKNOWN : DB_DIAG_MAV_INVALID, result.frame_len);
+            if (result.msgid == 13000) {
+                db_diag_record(DB_DIAG_PVT_SEEN, result.frame_len);
+                if (result.res == FASTMAVLINK_PARSE_RESULT_OK || db_pvt_frame_valid(mav_parser_rx_buf, result.frame_len))
+                    db_diag_record(DB_DIAG_PVT_VALID, result.frame_len);
+            }
             ESP_LOGD(TAG, "Parser detected a full message (%lu total): result.frame_len %i", serial_total_decoded_mav_msgs,
                      result.frame_len);
+            if (result.msgid == 13000 && db_pvt_frame_valid(mav_parser_rx_buf, result.frame_len)) {
+                // A complete PVT update must not wait for packet-size batching or a continuous stream's idle timeout.
+                if (*serial_buff_pos) {
+                    db_send_to_all_clients(tcp_clients, udp_conns, serial_buffer, *serial_buff_pos);
+                    *serial_buff_pos = 0;
+                }
+                db_send_to_all_clients(tcp_clients, udp_conns, mav_parser_rx_buf, result.frame_len);
+                db_status_led_mark_serial_mavlink_rx();
+                continue;
+            }
             // Check if the new message will fit in the buffer
             if (result.frame_len > packet_size) {
                 if (*serial_buff_pos > 0) {
@@ -548,30 +582,88 @@ static db_rtcm3_framer_t db_rtcm_framer;    // static zero init = empty framer
 static fmav_status_t fmav_status_rtcm;      // transmit sequence of the generated GPS_RTCM_DATA messages
 static uint8_t db_rtcm_mav_sequence = 0;    // 5 bit GPS_RTCM_DATA sequence id for fragmented RTCM messages
 
-_Static_assert(DB_RTCM_BUNDLE_MAX <= DB_ESPNOW_V2_PAYLOAD_MAX, "A complete correction must fit one v2 packet");
+_Static_assert(DB_RTCM_BUNDLE_MAX + DB_RTCM_PACK_PREFIX_LEN <= DB_ESPNOW_V2_PAYLOAD_MAX,
+               "A complete correction must fit one v2 packet");
 
-/** Validate one self-contained correction before delivering it; no partial state is shared between radio sources. */
-void db_handle_rtcm_bundle(const uint8_t *bundle, size_t length) {
+// v2 GND: complete corrections waiting for one ESP-NOW packet. A correction is sent at once while the radio TX queue
+// is empty, so there is no added delay at normal load. While packets are waiting for the radio, new corrections are
+// collected and sent together as soon as the queue is empty again, when the next one does not fit, or when the RTCM
+// input was quiet for serial_timeout. Bursts then need few large packets instead of many small ones.
+static uint8_t db_rtcm_pack[DB_ESPNOW_V2_PAYLOAD_MAX];
+static size_t db_rtcm_pack_len = 0;
+
+/** @return true if no packet waits in the radio TX queue, so a new packet goes on air right after the current one */
+static bool db_rtcm_radio_queue_empty(void) {
+    return db_espnow_send_queue == NULL || uxQueueMessagesWaiting(db_espnow_send_queue) == 0;
+}
+
+/** Queue the collected corrections as one ESP-NOW v2 packet; does nothing when nothing is collected. */
+static void db_rtcm_pack_flush(void) {
+    if (db_rtcm_pack_len == 0) return;
+    db_espnow_queue_rtcm(db_rtcm_pack, db_rtcm_pack_len);
+    db_rtcm_pack_len = 0;
+}
+
+/**
+ * Adds one bundle to the v2 packet being collected; sends the collected packet first if the bundle does not fit.
+ * Sends right away when the radio TX queue is empty.
+ *
+ * @param bundle All #233 messages of one complete RTCM frame
+ * @param length Length of the bundle
+ */
+static void db_rtcm_pack_add(const uint8_t *bundle, size_t length) {
+    size_t used = db_rtcm_pack_append(db_rtcm_pack, db_rtcm_pack_len, sizeof(db_rtcm_pack), bundle, length);
+    if (used == 0 && db_rtcm_pack_len > 0) {
+        db_rtcm_pack_flush();
+        used = db_rtcm_pack_append(db_rtcm_pack, 0, sizeof(db_rtcm_pack), bundle, length);
+    }
+    if (used > 0) db_rtcm_pack_len = used;
+    if (db_rtcm_radio_queue_empty()) db_rtcm_pack_flush();
+}
+
+/**
+ * Validates one bundle of a received v2 RTCM packet and delivers its frame: raw to the RTK GPS output if active,
+ * otherwise its #233 messages to the flight controller.
+ *
+ * @param bundle All #233 messages of one RTCM frame
+ * @param length Length of the bundle
+ * @param context uint32_t[2] counters: valid, invalid
+ */
+static void db_handle_one_rtcm_bundle(const uint8_t *bundle, size_t length, void *context) {
+    uint32_t *counters = (uint32_t *) context;
     static uint8_t frame[DB_RTCM3_MAX_FRAME_LEN];
-    static uint32_t valid, invalid;
-    static int64_t last_log_us;
     const size_t frame_length = db_rtcm_bundle_decode(bundle, length, frame, sizeof(frame));
     if (frame_length == 0) {
-        invalid++;
-    } else {
-        valid++;
-        db_status_led_mark_radio_rx();
-        if (db_rtcm_uart_is_active()) {
-            db_rtcm_uart_write_frame(frame, frame_length);
-        } else {
-            // The entire bundle is validated before any of its #233 bytes reach the flight controller.
-            write_to_serial(bundle, (unsigned int) length);
-        }
+        counters[1]++;
+        return;
     }
+    counters[0]++;
+    db_diag_record(DB_DIAG_RTCM_VALID, frame_length);
+    db_diag_rtcm_frame(db_rtcm3_message_type(frame, frame_length), frame_length);
+    db_status_led_mark_radio_rx();
+    if (db_rtcm_uart_is_active()) {
+        db_rtcm_uart_write_frame(frame, frame_length);
+    } else {
+        // The entire bundle is validated before any of its #233 bytes reach the flight controller.
+        write_to_serial(bundle, (unsigned int) length);
+    }
+}
+
+/**
+ * Delivers a received v2 RTCM packet: one or more bundles (see db_rtcm_bundle.h), each validated on its own, so no
+ * partial state is shared between packets or radio sources. A packet with broken framing delivers nothing.
+ */
+void db_handle_rtcm_bundle(const uint8_t *packet, size_t length) {
+    static uint32_t counters[2];    // valid, invalid bundles
+    static uint32_t packets, malformed;
+    static int64_t last_log_us;
+    packets++;
+    if (db_rtcm_pack_for_each(packet, length, db_handle_one_rtcm_bundle, counters) < 0) malformed++;
     const int64_t now = esp_timer_get_time();
     if (now - last_log_us >= 10000000) {
         last_log_us = now;
-        ESP_LOGI(TAG, "RTCM v2 bundles: valid=%lu invalid=%lu", (unsigned long) valid, (unsigned long) invalid);
+        ESP_LOGI(TAG, "RTCM v2: packets=%lu malformed=%lu bundles valid=%lu invalid=%lu", (unsigned long) packets,
+                 (unsigned long) malformed, (unsigned long) counters[0], (unsigned long) counters[1]);
     }
 }
 
@@ -618,12 +710,14 @@ static void db_rtcm_buffer_mavlink_frame(db_rtcm_to_mavlink_ctx_t *ctx, uint8_t 
  */
 static void db_rtcm_frame_to_mavlink(const uint8_t *frame, uint16_t frame_length, void *context) {
     db_rtcm_to_mavlink_ctx_t *ctx = (db_rtcm_to_mavlink_ctx_t *) context;
+    db_diag_record(DB_DIAG_RTCM_VALID, frame_length);
+    db_diag_rtcm_frame(db_rtcm3_message_type(frame, frame_length), frame_length);
     if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND && db_espnow_v2_enabled()) {
         static uint8_t bundle[DB_RTCM_BUNDLE_MAX];
         const size_t length = db_rtcm_bundle_encode(frame, frame_length, DB_RTCM_MAV_SYS_ID, db_get_mav_comp_id(),
                                                     &db_rtcm_mav_sequence, &fmav_status_rtcm, bundle, sizeof(bundle));
-        if (length > 0) db_espnow_queue_rtcm(bundle, length);
-        return; // A complete correction is queued now, without packet-size batching or the serial idle timer.
+        if (length > 0) db_rtcm_pack_add(bundle, length);
+        return; // Sent with the other corrections of this epoch when the input goes quiet or the packet is full.
     }
     db_rtcm_mav_part_t parts[DB_RTCM_MAV_MAX_PARTS];
     const uint8_t part_count = db_rtcm_mav_split(frame, frame_length, &db_rtcm_mav_sequence, parts);
@@ -652,8 +746,8 @@ static void db_rtcm_frame_to_mavlink(const uint8_t *frame, uint16_t frame_length
  * @param serial_buffer Buffer that collects MAVLink frames until they are sent via radio
  * @param serial_buff_pos Number of bytes already in serial_buffer
  */
-void db_read_serial_rtcm_to_mavlink(int *tcp_clients, udp_conn_list_t *udp_conns, uint8_t *serial_buffer,
-                                    unsigned int *serial_buff_pos) {
+static void db_read_rtcm_source(int *tcp_clients, udp_conn_list_t *udp_conns, uint8_t *serial_buffer,
+                               unsigned int *serial_buff_pos, bool dedicated) {
     uint8_t uart_read_buf[DB_SERIAL_PACK_SIZE_MAX];
     uint16_t packet_size = DB_PARAM_SERIAL_PACK_SIZE;
     if (packet_size < 1U) {
@@ -678,13 +772,20 @@ void db_read_serial_rtcm_to_mavlink(int *tcp_clients, udp_conn_list_t *udp_conns
     static TickType_t last_tick = 0;    // time when we received something from the serial interface for the last time
     const TickType_t current_tick = xTaskGetTickCount();
 
-    const int bytes_read = db_read_serial(uart_read_buf, sizeof(uart_read_buf));
+    // v2: corrections collected while the radio was busy go out as one packet as soon as its TX queue is empty
+    if (db_rtcm_pack_len > 0 && db_rtcm_radio_queue_empty()) db_rtcm_pack_flush();
+
+    const int bytes_read = dedicated ? db_rtcm_uart_read(uart_read_buf, sizeof(uart_read_buf)) :
+                                      db_read_serial(uart_read_buf, sizeof(uart_read_buf));
     if (bytes_read <= 0) {
         // did not read anything this cycle -> check serial read timeout
         if (current_tick - last_tick >= pdMS_TO_TICKS(DB_PARAM_SERIAL_TIMEOUT_MS)) {
             last_tick = current_tick;
             // Release real frames held back by a false frame start that is still waiting for bytes.
+            const uint32_t skipped = db_rtcm_framer.skipped_bytes;
             db_rtcm3_framer_on_idle(&db_rtcm_framer, db_rtcm_frame_to_mavlink, &ctx);
+            if (db_rtcm_framer.skipped_bytes != skipped) db_diag_record(DB_DIAG_RTCM_SKIPPED, db_rtcm_framer.skipped_bytes - skipped);
+            db_rtcm_pack_flush();   // v2: the epoch is complete, send all collected corrections as one packet
             if (*serial_buff_pos > 0) {
                 db_send_to_all_clients(tcp_clients, udp_conns, serial_buffer, *serial_buff_pos);
                 *serial_buff_pos = 0;
@@ -694,5 +795,20 @@ void db_read_serial_rtcm_to_mavlink(int *tcp_clients, udp_conn_list_t *udp_conns
     }
     last_tick = current_tick;
     serial_total_byte_count += bytes_read;
+    db_diag_record(DB_DIAG_RTCM_INPUT, bytes_read);
+    const uint32_t skipped = db_rtcm_framer.skipped_bytes;
     db_rtcm3_framer_feed(&db_rtcm_framer, uart_read_buf, (size_t) bytes_read, db_rtcm_frame_to_mavlink, &ctx);
+    if (db_rtcm_framer.skipped_bytes != skipped) db_diag_record(DB_DIAG_RTCM_SKIPPED, db_rtcm_framer.skipped_bytes - skipped);
+}
+
+/** Feed the legacy single-port raw correction mode from its configured main serial source. */
+void db_read_serial_rtcm_to_mavlink(int *tcp_clients, udp_conn_list_t *udp_conns, uint8_t *buffer, unsigned int *position) {
+    db_read_rtcm_source(tcp_clients, udp_conns, buffer, position, false);
+}
+
+/** Feed UART0 RTCM independently of main-port MAVLink, retaining a separate batching buffer. */
+void db_read_dedicated_rtcm(int *tcp_clients, udp_conn_list_t *udp_conns) {
+    static uint8_t buffer[UART_BUF_SIZE];
+    static unsigned int position;
+    if (db_rtcm_uart_input_active()) db_read_rtcm_source(tcp_clients, udp_conns, buffer, &position, true);
 }

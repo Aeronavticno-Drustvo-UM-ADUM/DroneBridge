@@ -48,6 +48,7 @@
 #include "db_serial.h"
 #include "db_led_indicator.h"
 #include "db_rtcm_uart.h"
+#include "db_management.h"
 #include "globals.h"
 
 #include <db_timers.h>
@@ -842,7 +843,10 @@ void app_main() {
         netbiosns_set_name("dronebridge");
     }
     ESP_ERROR_CHECK(init_fs());
+    db_management_snapshot_reserved_pins(); // before any DroneBridge UART reserves its own pins
     db_rtcm_uart_init();    // before the control module opens the main serial UART; logs and stays off on problems
+    const esp_err_t management_result = db_management_start();
+    if (management_result != ESP_OK) ESP_LOGW(TAG, "Local management unavailable: %s", esp_err_to_name(management_result));
     db_start_control_module();
 
     db_timer_start_mavlink_heartbeat();

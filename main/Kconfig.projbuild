@@ -71,14 +71,15 @@ menu "DroneBridge for ESP32 Configuration"
     endchoice
 
     config DB_RTCM_UART
-        bool "RTK GPS output: send RTCM from MAVLink GPS_RTCM_DATA to a second UART"
+        bool "Dedicated RTCM UART0: GND input / AIR output"
         default n
-        depends on DB_SERIAL_OPTION_UART && ESP_CONSOLE_USB_SERIAL_JTAG
+        depends on !ESP_CONSOLE_UART
         help
-            For air units with an RTK GNSS receiver (e.g. u-blox F9P rover). MAVLink GPS_RTCM_DATA (#233) received from
+            On GND units, UART0 receives raw RTCM from the base while the main serial port carries MAVLink.
+            On AIR units with an RTK GNSS receiver (e.g. u-blox F9P rover). MAVLink GPS_RTCM_DATA (#233) received from
             a ground unit is re-assembled into raw RTCM and written to UART0 (TX only) instead of the flight controller
             UART. The flight controller never receives #233 while the output is active.
-            UART0 must be free, so the system console has to be on USB/JTAG (ESP_CONSOLE_USB_SERIAL_JTAG).
+            UART0 must be free: use a USB/JTAG console or disable the console.
             Enable/disable, TX GPIO and baud rate are settings (web interface and MAVLink parameters). The defaults
             are on, the default UART0 TX pin of the chip and 115200 baud.
 

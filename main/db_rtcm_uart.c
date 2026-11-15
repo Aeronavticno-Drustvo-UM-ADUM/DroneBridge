@@ -31,15 +31,18 @@
 #include "db_parameters.h"
 #include "db_rtcm.h"
 #include "db_rtcm_bundle.h"
+#include "db_diagnostics.h"
 
 #define TAG "DB_RTCM_UART"
 
 #define DB_RTCM_UART_NUM            UART_NUM_0
-#define DB_RTCM_UART_RX_BUF_SIZE    (SOC_UART_FIFO_LEN * 2)     // RX is not used, but the driver needs a buffer
+#define DB_RTCM_UART_RX_BUF_SIZE    4096                        // absorb correction bursts while main UART is serviced
 #define DB_RTCM_UART_TX_BUF_SIZE    4096                        // about 4 s of corrections, absorbs radio bursts
 #define DB_RTCM_UART_STATS_PERIOD_US (10 * 1000 * 1000)
 
 static bool s_active = false;
+static bool s_input = false;
+static QueueHandle_t s_uart_events;
 static db_rtcm_mav_reassembler_t s_reassembler;
 static uint32_t s_blocks_written = 0;
 static uint32_t s_bytes_written = 0;
@@ -54,9 +57,9 @@ static int64_t s_last_frame_us, s_max_frame_gap_us;
  * @param pin GPIO number from the rtcm_gpio_tx setting
  * @return NULL if the pin is usable, otherwise a short reason for the log
  */
-static const char *db_rtcm_uart_pin_problem(uint8_t pin) {
-    if (!GPIO_IS_VALID_OUTPUT_GPIO(pin)) {
-        return "not a valid output pin";
+static __attribute__((unused)) const char *db_rtcm_uart_pin_problem(uint8_t pin) {
+    if (!(s_input ? GPIO_IS_VALID_GPIO(pin) : GPIO_IS_VALID_OUTPUT_GPIO(pin))) {
+        return "not a valid UART pin";
     }
 #if defined(USB_INT_PHY0_DM_GPIO_NUM) && defined(USB_INT_PHY0_DP_GPIO_NUM)
     if (pin == USB_INT_PHY0_DM_GPIO_NUM || pin == USB_INT_PHY0_DP_GPIO_NUM) {
@@ -95,14 +98,20 @@ esp_err_t db_rtcm_uart_init(void) {
         ESP_LOGI(TAG, "RTK GPS output disabled by setting");
         return ESP_OK;
     }
-    const uint8_t tx_pin = DB_PARAM_RTCM_GPIO_TX;
+    if ((DB_PARAM_RADIO_MODE != DB_WIFI_MODE_ESPNOW_GND && DB_PARAM_RADIO_MODE != DB_WIFI_MODE_ESPNOW_AIR) ||
+        DB_PARAM_SERIAL_PROTO != DB_SERIAL_PROTOCOL_MAVLINK) {
+        ESP_LOGE(TAG, "Dedicated RTCM UART requires ESP-NOW GND/AIR with main serial MAVLink mode");
+        return ESP_ERR_INVALID_ARG;
+    }
+    s_input = DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND;
+    const uint8_t tx_pin = s_input ? DB_PARAM_RTCM_GPIO_RX : DB_PARAM_RTCM_GPIO_TX;
     const char *problem = db_rtcm_uart_pin_problem(tx_pin);
     if (problem != NULL) {
         ESP_LOGE(TAG, "RTK GPS output NOT started: GPIO %u is %s. Change rtcm_gpio_tx or the main UART pins.", tx_pin,
                  problem);
         return ESP_ERR_INVALID_ARG;
     }
-    esp_err_t err = uart_driver_install(DB_RTCM_UART_NUM, DB_RTCM_UART_RX_BUF_SIZE, DB_RTCM_UART_TX_BUF_SIZE, 0, NULL, 0);
+    esp_err_t err = uart_driver_install(DB_RTCM_UART_NUM, DB_RTCM_UART_RX_BUF_SIZE, DB_RTCM_UART_TX_BUF_SIZE, 16, &s_uart_events, 0);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "RTK GPS output NOT started: uart_driver_install failed (%s)", esp_err_to_name(err));
         return err;
@@ -117,14 +126,15 @@ esp_err_t db_rtcm_uart_init(void) {
     };
     err = uart_param_config(DB_RTCM_UART_NUM, &uart_config);
     if (err == ESP_OK) {
-        err = uart_set_pin(DB_RTCM_UART_NUM, tx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+        err = uart_set_pin(DB_RTCM_UART_NUM, s_input ? UART_PIN_NO_CHANGE : tx_pin,
+                           s_input ? tx_pin : UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "RTK GPS output NOT started: UART configuration failed (%s)", esp_err_to_name(err));
         uart_driver_delete(DB_RTCM_UART_NUM);
         return err;
     }
-    if (tx_pin != U0TXD_GPIO_NUM) {
+    if (!s_input && tx_pin != U0TXD_GPIO_NUM) {
         // The default UART0 TX pin is still connected to UART0 by the IO MUX. Release it, so the corrections do not
         // also appear there. If the main UART uses that pin, it configures it again when it is opened afterwards.
         gpio_reset_pin(U0TXD_GPIO_NUM);
@@ -132,6 +142,10 @@ esp_err_t db_rtcm_uart_init(void) {
     db_rtcm_mav_reassembler_init(&s_reassembler);
     s_last_stats_us = esp_timer_get_time();
     s_active = true;
+    if (s_input) {
+        ESP_LOGI(TAG, "RTCM input active on UART0 RX GPIO %u at %ld baud; main UART remains independent", tx_pin, (long) DB_PARAM_RTCM_BAUD);
+        return ESP_OK;
+    }
     ESP_LOGI(TAG, "RTK GPS output active: GPS_RTCM_DATA -> raw RTCM on UART%d TX GPIO %u, %ld baud. "
                   "#233 is no longer sent to the flight controller.", DB_RTCM_UART_NUM, tx_pin,
              (long) DB_PARAM_RTCM_BAUD);
@@ -143,7 +157,23 @@ esp_err_t db_rtcm_uart_init(void) {
  * @return true if the RTK GPS output is running. GPS_RTCM_DATA must then not be forwarded to the flight controller.
  */
 bool db_rtcm_uart_is_active(void) {
-    return s_active;
+    return s_active && !s_input;
+}
+
+/** Return whether UART0 is a dedicated raw correction input on this GND unit. */
+bool db_rtcm_uart_input_active(void) { return s_active && s_input; }
+
+/** Read the independent GND correction UART without blocking the telemetry task. */
+int db_rtcm_uart_read(uint8_t *data, size_t capacity) {
+    if (!s_active || !s_input || !data || !capacity) return 0;
+    uart_event_t event;
+    for (unsigned i = 0; s_uart_events && i < 16 && xQueueReceive(s_uart_events, &event, 0) == pdTRUE; i++) {
+        if (event.type == UART_FIFO_OVF || event.type == UART_BUFFER_FULL ||
+            event.type == UART_FRAME_ERR || event.type == UART_PARITY_ERR) db_diag_record(DB_DIAG_SERIAL_ERROR, event.size);
+    }
+    const int count = uart_read_bytes(DB_RTCM_UART_NUM, data, capacity, 0);
+    if (count < 0) db_diag_record(DB_DIAG_SERIAL_ERROR, 0);
+    return count > 0 ? count : 0;
 }
 
 /**
@@ -169,12 +199,15 @@ static bool db_rtcm_uart_write_block(const uint8_t *block, size_t length) {
     size_t free_space = 0;
     if (uart_get_tx_buffer_free_size(DB_RTCM_UART_NUM, &free_space) != ESP_OK || free_space < length) {
         s_blocks_dropped++;
+        db_diag_record(DB_DIAG_RTCM_OUTPUT_DROP, length);
         return false;
     }
     if (uart_write_bytes(DB_RTCM_UART_NUM, block, length) != (int) length) {
         s_blocks_dropped++;
+        db_diag_record(DB_DIAG_RTCM_OUTPUT_DROP, length);
         return false;
     }
+    db_diag_record(DB_DIAG_RTCM_OUTPUT, length);
     s_blocks_written++;
     s_bytes_written += (uint32_t) length;
     return true;

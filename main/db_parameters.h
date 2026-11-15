@@ -44,8 +44,8 @@ typedef bool (*db_param_output_callback_t)(const uint8_t *line, size_t line_leng
 #define DB_MATURITY_VERSION "stable"
 #define DB_TYPE_VERSION 255 // FIRMWARE_VERSION_TYPE_OFFICIAL -> https://mavlink.io/en/messages/common.html#FIRMWARE_VERSION_TYPE
 
-#define DB_PARAM_TOTAL_NUM          31  // total number of db parameters
-#define DB_PARAM_MAV_CNT            22  // Number of MAVLink parameters returned by ESP32 in the PARAM message. Needed by GCS.
+#define DB_PARAM_TOTAL_NUM          39  // total number of db parameters
+#define DB_PARAM_MAV_CNT            30  // Number of MAVLink parameters returned by ESP32 in the PARAM message. Needed by GCS.
 
 #define DB_PARAM_NAME_MAXLEN        16      // max len of a parameter/key stored in the ESP32 NVM
 #define DB_PARAM_MAX_MAV_PARAM_NAME_LEN 16  // max len of the field used to store the mav param name (max len 16 by def.)
@@ -108,6 +108,14 @@ typedef bool (*db_param_output_callback_t)(const uint8_t *line, size_t line_leng
 #define DB_PARAM_ESPNOW_V2 db_param_espnow_v2.value.db_param_u8.value
 #define DB_PARAM_RTCM_EN db_param_rtcm_en.value.db_param_u8.value
 #define DB_PARAM_RTCM_GPIO_TX db_param_rtcm_gpio_tx.value.db_param_u8.value
+#define DB_PARAM_RTCM_GPIO_RX db_param_rtcm_gpio_rx.value.db_param_u8.value
+#define DB_PARAM_MGMT_MODE db_param_mgmt_mode.value.db_param_u8.value
+#define DB_PARAM_MGMT_UART db_param_mgmt_uart.value.db_param_u8.value
+#define DB_PARAM_MGMT_GPIO_RX db_param_mgmt_gpio_rx.value.db_param_u8.value
+#define DB_PARAM_MGMT_GPIO_TX db_param_mgmt_gpio_tx.value.db_param_u8.value
+#define DB_PARAM_MGMT_BAUD db_param_mgmt_baud.value.db_param_i32.value
+#define DB_PARAM_ESPNOW_PHY db_param_espnow_phy.value.db_param_u8.value
+#define DB_PARAM_MONITOR_RX_ALL db_param_monitor_rx_all.value.db_param_u8.value
 #define DB_PARAM_RTCM_BAUD db_param_rtcm_baud.value.db_param_i32.value
 
 enum E_DB_WIFI_MODE {
@@ -212,6 +220,15 @@ extern db_parameter_t db_param_espnow_v2;
 extern db_parameter_t db_param_rtcm_en;
 extern db_parameter_t db_param_rtcm_gpio_tx;
 extern db_parameter_t db_param_rtcm_baud;
+
+extern db_parameter_t db_param_rtcm_gpio_rx;
+extern db_parameter_t db_param_mgmt_mode;
+extern db_parameter_t db_param_mgmt_uart;
+extern db_parameter_t db_param_mgmt_gpio_rx;
+extern db_parameter_t db_param_mgmt_gpio_tx;
+extern db_parameter_t db_param_mgmt_baud;
+extern db_parameter_t db_param_espnow_phy;
+extern db_parameter_t db_param_monitor_rx_all;
 
 void db_param_init_parameters();
 void db_param_set_to_default(db_parameter_t *db_parameter);

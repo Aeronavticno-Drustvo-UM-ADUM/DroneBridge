@@ -318,18 +318,25 @@
                 </div>
             </div>
             <div id="rtcm_uart_div" style="display:none">
-                <h3 style="margin-top: 2rem">RTK GPS output</h3>
+                <h3 style="margin-top: 2rem">Dedicated RTCM UART0</h3>
                 <div class="row">
                     <div class="twelve columns">
                         <div class="checkbox-wrapper-14">
                             <input id="rtcm_en" name="rtcm_en" type="checkbox" class="switch">
-                            <label class="tooltip" for="rtcm_en"><span class="tooltiptext">For air units with an RTK GNSS receiver. RTK corrections (MAVLink GPS_RTCM_DATA #233) from the ground station are sent as raw RTCM to this TX pin instead of to the flight controller. Wire it to the receiver's RTCM input, e.g. u-blox F9P RX2.</span>Send RTK corrections to the GNSS receiver</label>
+                            <label class="tooltip" for="rtcm_en"><span class="tooltiptext">On GND units, UART0 receives raw RTCM from the GNSS base using the RX pin. On AIR units, RTK corrections (MAVLink GPS_RTCM_DATA #233) from the ground station are sent as raw RTCM to this TX pin instead of to the flight controller. Wire it to the receiver's RTCM input, e.g. u-blox F9P RX2.</span>Enable independent RTCM UART0</label>
                         </div>
+                    </div>
+                </div>
+                <p>The main serial port carries MAVLink. Save and reboot after changing ports.</p>
+                <div class="row">
+                    <div class="six columns">
+                        <label for="rtcm_gpio_rx">GND RTCM RX GPIO</label>
+                        <input type="number" name="rtcm_gpio_rx" value="" id="rtcm_gpio_rx" min="0" max="48">
                     </div>
                 </div>
                 <div class="row">
                     <div class="six columns">
-                        <label for="rtcm_gpio_tx">RTK GPS TX GPIO</label>
+                        <label for="rtcm_gpio_tx">AIR RTCM TX GPIO</label>
                         <input type="number" name="rtcm_gpio_tx" value="" id="rtcm_gpio_tx" min="0" max="48">
                     </div>
                     <div class="six columns">
@@ -344,6 +351,50 @@
                             <option value="9600">9600</option>
                         </select>
                     </div>
+                </div>
+            </div>
+            <div class="row">
+                <div class="six columns">
+                    <label for="espnow_phy">ESP-NOW transmit PHY (after reboot)</label>
+                    <select name="espnow_phy" id="espnow_phy" form="settings_form">
+                        <option value="0">SDK default</option>
+                        <option value="1">Long Range 250 kbit/s</option>
+                        <option value="2">Long Range 500 kbit/s</option>
+                    </select>
+                </div>
+                <div class="six columns checkbox-wrapper-14">
+                    <input id="monitor_rx_all" name="monitor_rx_all" type="checkbox" class="switch">
+                    <label for="monitor_rx_all">GND monitor receives other GND traffic</label>
+                </div>
+            </div>
+            <h3 style="margin-top: 2rem">Local serial management</h3>
+            <p>DBCTL commands configure and diagnose the device locally. USB management requires UART data; UART management requires a free UART and pins. Changes apply after saving and rebooting.</p>
+            <div class="row">
+                <div class="six columns">
+                    <label for="mgmt_mode">Management interface</label>
+                    <select name="mgmt_mode" id="mgmt_mode" form="settings_form">
+                        <option value="0">Disabled</option>
+                        <option value="1">USB Serial/JTAG</option>
+                        <option value="2">UART</option>
+                    </select>
+                </div>
+                <div class="six columns">
+                    <label for="mgmt_uart">Management UART number</label>
+                    <input type="number" name="mgmt_uart" id="mgmt_uart" min="0" max="2">
+                </div>
+            </div>
+            <div class="row">
+                <div class="four columns">
+                    <label for="mgmt_gpio_rx">Management RX GPIO</label>
+                    <input type="number" name="mgmt_gpio_rx" id="mgmt_gpio_rx" min="0" max="48">
+                </div>
+                <div class="four columns">
+                    <label for="mgmt_gpio_tx">Management TX GPIO</label>
+                    <input type="number" name="mgmt_gpio_tx" id="mgmt_gpio_tx" min="0" max="48">
+                </div>
+                <div class="four columns">
+                    <label for="mgmt_baud">Management baud</label>
+                    <input type="number" name="mgmt_baud" id="mgmt_baud" min="1200" max="5000000">
                 </div>
             </div>
             <div id="rep_rssi_dbm_div" class="row">

@@ -10,8 +10,11 @@ set(SRCS
         db_espnow_mavlink_parser.c
         db_espnow_binding.c
         db_serial.c
+        db_pvt.c
         db_mavlink_msgs.c
         db_parameters.c
+        db_management.c
+        db_diagnostics.c
         db_rtcm.c
         db_rtcm_bundle.c
         db_rtcm_uart.c

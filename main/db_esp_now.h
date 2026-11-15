@@ -22,11 +22,15 @@
 #define DB_ESP32_DB_ESP_NOW_H
 
 #include <stdint.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <esp_now.h>
 #include "db_espnow_limits.h"
 #include "db_espnow_wire.h"
 
 #define ESPNOW_QUEUE_SIZE   6
+#define DB_ESPNOW_SEND_QUEUE_SIZE   16  // radio TX queue: room for bursts of packed RTCM next to telemetry
+#define DB_ESPNOW_RTCM_ENQUEUE_WAIT_MS 10   // how long a correction packet may wait for a free TX queue slot
 #define ESPNOW_MAXDELAY     512
 #define DB_ESPNOW_AES_KEY_LEN      256  // in bits 128 & 192 are supported by ESP32
 #define DB_ESPNOW_PAYLOAD_MAXSIZE DB_ESPNOW_LEGACY_PAYLOAD_MAX
@@ -120,10 +124,17 @@ void db_start_espnow_module();
 /** Return the boot-selected transport mode; parameter changes take effect after reboot. */
 bool db_espnow_v2_enabled(void);
 
+/** Return the explicitly requested broadcast PHY, or zero for the SDK default. */
+uint8_t db_espnow_phy_requested(void);
+/** Return the applied PHY profile, -1 on a failed request, or zero for an unspecified SDK default. */
+int db_espnow_phy_applied(void);
+/** Return the last PHY configuration API result. */
+esp_err_t db_espnow_phy_error(void);
+
 /** Return the maximum user payload of the boot-selected transport envelope. */
 size_t db_espnow_payload_max(void);
 
-/** Copy one complete correction bundle to the TX queue without blocking; false means it was dropped. */
+/** Copy one packed correction payload to the TX queue, waiting up to DB_ESPNOW_RTCM_ENQUEUE_WAIT_MS; false = dropped. */
 bool db_espnow_queue_rtcm(const uint8_t *bundle, size_t length);
 
 _Noreturn void process_espnow_data();

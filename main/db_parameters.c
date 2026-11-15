@@ -521,6 +521,62 @@ db_parameter_t db_param_espnow_v2 = {
         .value = {.db_param_u8 = {.value = 0, .default_value = 0, .min = 0, .max = 1}}
 };
 
+/** Persistent rtcm_gpio_rx setting; port changes take effect after saving and rebooting. */
+db_parameter_t db_param_rtcm_gpio_rx = {
+    .db_name = "rtcm_gpio_rx", .type = UINT8,
+    .mav_t = {.param_name = "RTCM_RX_PIN", .param_index = 22, .param_type = MAV_PARAM_TYPE_UINT8},
+    .value = {.db_param_u8 = {.value = U0RXD_GPIO_NUM, .default_value = U0RXD_GPIO_NUM, .min = 0, .max = SOC_GPIO_IN_RANGE_MAX}}
+};
+
+/** Persistent mgmt_mode setting; port changes take effect after saving and rebooting. */
+db_parameter_t db_param_mgmt_mode = {
+    .db_name = "mgmt_mode", .type = UINT8,
+    .mav_t = {.param_name = "MGMT_MODE", .param_index = 23, .param_type = MAV_PARAM_TYPE_UINT8},
+    .value = {.db_param_u8 = {.value = 0, .default_value = 0, .min = 0, .max = 2}}
+};
+
+/** Persistent mgmt_uart setting; port changes take effect after saving and rebooting. */
+db_parameter_t db_param_mgmt_uart = {
+    .db_name = "mgmt_uart", .type = UINT8,
+    .mav_t = {.param_name = "MGMT_UART", .param_index = 24, .param_type = MAV_PARAM_TYPE_UINT8},
+    .value = {.db_param_u8 = {.value = 0, .default_value = 0, .min = 0, .max = SOC_UART_HP_NUM - 1}}
+};
+
+/** Persistent mgmt_gpio_rx setting; port changes take effect after saving and rebooting. */
+db_parameter_t db_param_mgmt_gpio_rx = {
+    .db_name = "mgmt_gpio_rx", .type = UINT8,
+    .mav_t = {.param_name = "MGMT_RX_PIN", .param_index = 25, .param_type = MAV_PARAM_TYPE_UINT8},
+    .value = {.db_param_u8 = {.value = U0RXD_GPIO_NUM, .default_value = U0RXD_GPIO_NUM, .min = 0, .max = SOC_GPIO_IN_RANGE_MAX}}
+};
+
+/** Persistent mgmt_gpio_tx setting; port changes take effect after saving and rebooting. */
+db_parameter_t db_param_mgmt_gpio_tx = {
+    .db_name = "mgmt_gpio_tx", .type = UINT8,
+    .mav_t = {.param_name = "MGMT_TX_PIN", .param_index = 26, .param_type = MAV_PARAM_TYPE_UINT8},
+    .value = {.db_param_u8 = {.value = U0TXD_GPIO_NUM, .default_value = U0TXD_GPIO_NUM, .min = 0, .max = SOC_GPIO_OUT_RANGE_MAX}}
+};
+
+/** Persistent local management UART baud rate; never applies to the telemetry UART. */
+db_parameter_t db_param_mgmt_baud = {
+    .db_name = "mgmt_baud", .type = INT32,
+    .mav_t = {.param_name = "MGMT_BAUD", .param_index = 27, .param_type = MAV_PARAM_TYPE_INT32},
+    .value = {.db_param_i32 = {.value = 115200, .default_value = 115200, .min = 1200, .max = 5000000}}
+};
+
+/** Select the broadcast peer PHY explicitly at boot; zero preserves the SDK default. */
+db_parameter_t db_param_espnow_phy = {
+    .db_name = "espnow_phy", .type = UINT8,
+    .mav_t = {.param_name = "ESPNOW_PHY", .param_index = 28, .param_type = MAV_PARAM_TYPE_UINT8},
+    .value = {.db_param_u8 = {.value = 0, .default_value = 0, .min = 0, .max = 2}}
+};
+
+/** Opt a GND monitor into observing other GND traffic without accepting endpoint commands from it. */
+db_parameter_t db_param_monitor_rx_all = {
+    .db_name = "monitor_rx_all", .type = UINT8,
+    .mav_t = {.param_name = "MONITOR_RX_ALL", .param_index = 29, .param_type = MAV_PARAM_TYPE_UINT8},
+    .value = {.db_param_u8 = {.value = 0, .default_value = 0, .min = 0, .max = 1}}
+};
+
 /**
  * Leaks memory. Only call during init of the parameters.
  * Inits a string parameter with the supplied values and ranges.
@@ -630,7 +686,15 @@ void db_param_init_parameters() {
             &db_param_rtcm_en,
             &db_param_rtcm_gpio_tx,
             &db_param_rtcm_baud,
-            &db_param_espnow_v2
+            &db_param_espnow_v2,
+            &db_param_rtcm_gpio_rx,
+            &db_param_mgmt_mode,
+            &db_param_mgmt_uart,
+            &db_param_mgmt_gpio_rx,
+            &db_param_mgmt_gpio_tx,
+            &db_param_mgmt_baud,
+            &db_param_espnow_phy,
+            &db_param_monitor_rx_all
     };
     memcpy(db_params, db_params_l, sizeof(db_params_l));
 }

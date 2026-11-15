@@ -173,10 +173,117 @@ static void test_bundle(void) {
     mbedtls_gcm_free(&aes);
 }
 
+typedef struct {
+    const uint8_t *bundle[64];
+    size_t length[64];
+    int count;
+} pack_seen_t;
+
+/** Record every bundle a packed payload delivers. */
+static void pack_collect(const uint8_t *bundle, size_t length, void *context) {
+    pack_seen_t *seen = (pack_seen_t *) context;
+    assert(seen->count < 64);
+    seen->bundle[seen->count] = bundle;
+    seen->length[seen->count] = length;
+    seen->count++;
+}
+
+/** Verify packing several bundles into one v2 payload, the legacy single-bundle form and malformed length chains. */
+static void test_pack(void) {
+    const size_t lengths[] = {25U, 156U, 136U, 156U, 176U, 12U};
+    enum { COUNT = sizeof(lengths) / sizeof(lengths[0]) };
+    uint8_t frames[COUNT][DB_RTCM3_MAX_FRAME_LEN], bundles[COUNT][DB_RTCM_BUNDLE_MAX], decoded[DB_RTCM3_MAX_FRAME_LEN];
+    size_t sizes[COUNT];
+    uint8_t pack[DB_ESPNOW_V2_PAYLOAD_MAX], damaged[DB_ESPNOW_V2_PAYLOAD_MAX + 1U];
+    fmav_status_t status = {0}; uint8_t sequence = 3;
+    size_t used = 0;
+    for (size_t i = 0; i < COUNT; i++) {
+        make_rtcm(frames[i], lengths[i]);
+        sizes[i] = db_rtcm_bundle_encode(frames[i], lengths[i], 67, 68, &sequence, &status, bundles[i], DB_RTCM_BUNDLE_MAX);
+        assert(sizes[i] > 0);
+        const size_t next = db_rtcm_pack_append(pack, used, sizeof(pack), bundles[i], sizes[i]);
+        assert(next == used + DB_RTCM_PACK_PREFIX_LEN + sizes[i]);
+        used = next;
+    }
+    pack_seen_t seen = {0};
+    assert(db_rtcm_pack_for_each(pack, used, pack_collect, &seen) == COUNT && seen.count == COUNT);
+    for (int i = 0; i < COUNT; i++) {
+        assert(seen.length[i] == sizes[i] && memcmp(seen.bundle[i], bundles[i], sizes[i]) == 0);
+        assert(db_rtcm_bundle_decode(seen.bundle[i], seen.length[i], decoded, sizeof(decoded)) == lengths[i]);
+        assert(memcmp(decoded, frames[i], lengths[i]) == 0);
+    }
+    // A damaged bundle inside an intact length chain is delivered but fails its own check; the others still decode.
+    memcpy(damaged, pack, used);
+    damaged[DB_RTCM_PACK_PREFIX_LEN + sizes[0] + DB_RTCM_PACK_PREFIX_LEN + 20U] ^= 0x01U;
+    seen.count = 0;
+    assert(db_rtcm_pack_for_each(damaged, used, pack_collect, &seen) == COUNT);
+    for (int i = 0; i < COUNT; i++) {
+        assert((db_rtcm_bundle_decode(seen.bundle[i], seen.length[i], decoded, sizeof(decoded)) == 0) == (i == 1));
+    }
+    // Broken length chains deliver nothing.
+    const size_t bad_lengths[] = {used - 1U, used + 1U, 1U, DB_RTCM_PACK_PREFIX_LEN};
+    memcpy(damaged, pack, used); damaged[used] = 0;
+    for (size_t i = 0; i < sizeof(bad_lengths) / sizeof(bad_lengths[0]); i++) {
+        seen.count = 0;
+        assert(db_rtcm_pack_for_each(damaged, bad_lengths[i], pack_collect, &seen) == -1 && seen.count == 0);
+    }
+    memcpy(damaged, pack, used);
+    damaged[0] = 0; damaged[1] = 0;     // zero length bundle
+    seen.count = 0;
+    assert(db_rtcm_pack_for_each(damaged, used, pack_collect, &seen) == -1 && seen.count == 0);
+    damaged[0] = (uint8_t) ((DB_RTCM_BUNDLE_MAX + 1U) >> 8); damaged[1] = (uint8_t) (DB_RTCM_BUNDLE_MAX + 1U);
+    assert(db_rtcm_pack_for_each(damaged, used, pack_collect, &seen) == -1 && seen.count == 0);
+    assert(db_rtcm_pack_for_each(NULL, used, pack_collect, &seen) == -1);
+    assert(db_rtcm_pack_for_each(pack, 0, pack_collect, &seen) == -1);
+    assert(db_rtcm_pack_for_each(pack, used, NULL, &seen) == -1);
+    // Legacy: an unprefixed bundle (starts with 0xFD) is one bundle.
+    assert(bundles[1][0] == 0xFDU);
+    seen.count = 0;
+    assert(db_rtcm_pack_for_each(bundles[1], sizes[1], pack_collect, &seen) == 1);
+    assert(seen.count == 1 && seen.bundle[0] == bundles[1] && seen.length[0] == sizes[1]);
+    // Appending stops exactly at the capacity and never writes past it.
+    used = 0;
+    size_t appended = 0;
+    for (;;) {
+        const size_t next = db_rtcm_pack_append(pack, used, sizeof(pack), bundles[4], sizes[4]);
+        if (next == 0) break;
+        used = next; appended++;
+    }
+    assert(appended == sizeof(pack) / (sizes[4] + DB_RTCM_PACK_PREFIX_LEN));
+    assert(sizeof(pack) - used < sizes[4] + DB_RTCM_PACK_PREFIX_LEN);
+    assert(db_rtcm_pack_append(pack, 0, sizeof(pack), bundles[4], 0) == 0);
+    assert(db_rtcm_pack_append(pack, 0, sizeof(pack), bundles[4], DB_RTCM_BUNDLE_MAX + 1U) == 0);
+    assert(db_rtcm_pack_append(pack, sizeof(pack) + 1U, sizeof(pack), bundles[4], sizes[4]) == 0);
+    // A full-size frame still fits a packet on its own.
+    make_rtcm(frames[0], DB_RTCM3_MAX_FRAME_LEN);
+    const size_t big = db_rtcm_bundle_encode(frames[0], DB_RTCM3_MAX_FRAME_LEN, 67, 68, &sequence, &status, bundles[0], DB_RTCM_BUNDLE_MAX);
+    assert(big > 0 && db_rtcm_pack_append(pack, 0, sizeof(pack), bundles[0], big) == big + DB_RTCM_PACK_PREFIX_LEN);
+    // Random payloads: whatever is accepted must be described exactly by its length chain.
+    uint32_t rng = 12345U;
+    for (unsigned round = 0; round < 200000U; round++) {
+        rng = rng * 1103515245U + 12345U;
+        const size_t length = 1U + (rng >> 8) % sizeof(damaged);
+        for (size_t i = 0; i < length; i++) { rng = rng * 1103515245U + 12345U; damaged[i] = (uint8_t) (rng >> 16); }
+        if (round % 3U == 0U) { damaged[0] = 0; damaged[1] = (uint8_t) ((rng >> 4) & 0x7FU); }
+        seen.count = 0;
+        const int count = db_rtcm_pack_for_each(damaged, length, pack_collect, &seen);
+        if (count < 0) { assert(seen.count == 0); continue; }
+        assert(count == seen.count);
+        if (damaged[0] == 0xFDU) { assert(count == 1 && seen.length[0] == length); continue; }
+        size_t total = 0;
+        for (int i = 0; i < count; i++) {
+            assert(seen.length[i] > 0 && seen.length[i] <= DB_RTCM_BUNDLE_MAX);
+            total += DB_RTCM_PACK_PREFIX_LEN + seen.length[i];
+        }
+        assert(total == length);
+    }
+}
+
 /** Run the ESP-NOW wire and RTCM bundle regression tests. */
 int main(void) {
     test_wire();
     test_bundle();
+    test_pack();
     puts("ESP-NOW v2 wire and RTCM bundle tests passed");
     return 0;
 }

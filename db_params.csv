@@ -30,3 +30,11 @@ espnow_v2,data,u8,0
 rtcm_en,data,u8,0
 rtcm_gpio_tx,data,u8,16
 rtcm_baud,data,i32,115200
+rtcm_gpio_rx,data,u8,17
+mgmt_mode,data,u8,0
+mgmt_uart,data,u8,0
+mgmt_gpio_rx,data,u8,17
+mgmt_gpio_tx,data,u8,16
+mgmt_baud,data,i32,115200
+espnow_phy,data,u8,0
+monitor_rx_all,data,u8,0

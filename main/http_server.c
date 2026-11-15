@@ -33,6 +33,7 @@
 #include "main.h"
 #include "db_serial.h"
 #include "db_espnow_binding.h"
+#include "db_management.h"
 
 #define TAG "DB_HTTP_REST"
 #define REST_CHECK(a, str, goto_tag, ...)                                              \
@@ -171,6 +172,12 @@ static esp_err_t settings_post_handler(httpd_req_t *req) {
     buf[total_len] = '\0';
 
     cJSON *root = cJSON_Parse(buf);
+    const char *problem = db_management_validate_update(root);
+    if (problem) {
+        cJSON_Delete(root);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, problem);
+        return ESP_ERR_INVALID_ARG;
+    }
     db_param_read_all_params_json(root);
     db_write_settings_to_nvs();
     ESP_LOGI(TAG, "Settings changed!");
@@ -348,6 +355,12 @@ static esp_err_t system_info_get_handler(httpd_req_t *req) {
 #else
     cJSON_AddNumberToObject(root, "has_rtcm_uart", 0);
 #endif
+#if SOC_USB_SERIAL_JTAG_SUPPORTED
+    cJSON_AddNumberToObject(root, "mgmt_usb_supported", 1);
+#else
+    cJSON_AddNumberToObject(root, "mgmt_usb_supported", 0);
+#endif
+    cJSON_AddNumberToObject(root, "uart_count", SOC_UART_HP_NUM);
     char mac_str[18];
     sprintf(mac_str, "%02X:%02X:%02X:%02X:%02X:%02X",
             LOCAL_MAC_ADDRESS[0], LOCAL_MAC_ADDRESS[1], LOCAL_MAC_ADDRESS[2], LOCAL_MAC_ADDRESS[3], LOCAL_MAC_ADDRESS[4], LOCAL_MAC_ADDRESS[5]);

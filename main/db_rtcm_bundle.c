@@ -67,3 +67,38 @@ size_t db_rtcm_bundle_decode(const uint8_t *bundle, size_t length, uint8_t *fram
     }
     return used;
 }
+
+/** Append one bundle with a big-endian two byte length prefix; never writes past capacity. */
+size_t db_rtcm_pack_append(uint8_t *pack, size_t used, size_t capacity, const uint8_t *bundle, size_t length) {
+    if (pack == NULL || bundle == NULL || length == 0 || length > DB_RTCM_BUNDLE_MAX || used > capacity ||
+        capacity - used < length + DB_RTCM_PACK_PREFIX_LEN) return 0;
+    pack[used] = (uint8_t) (length >> 8);
+    pack[used + 1U] = (uint8_t) length;
+    memcpy(pack + used + DB_RTCM_PACK_PREFIX_LEN, bundle, length);
+    return used + DB_RTCM_PACK_PREFIX_LEN + length;
+}
+
+/** Validate the complete prefix chain first, then deliver every bundle; accepts the unprefixed legacy form. */
+int db_rtcm_pack_for_each(const uint8_t *pack, size_t length, db_rtcm_pack_cb_t cb, void *context) {
+    if (pack == NULL || cb == NULL || length == 0) return -1;
+    if (pack[0] == 0xFDU) {
+        cb(pack, length, context);     // legacy: the whole payload is one bundle
+        return 1;
+    }
+    size_t position = 0;
+    int count = 0;
+    while (position < length) {
+        if (length - position < DB_RTCM_PACK_PREFIX_LEN) return -1;
+        const size_t bundle_length = ((size_t) pack[position] << 8) | pack[position + 1U];
+        if (bundle_length == 0 || bundle_length > DB_RTCM_BUNDLE_MAX ||
+            bundle_length > length - position - DB_RTCM_PACK_PREFIX_LEN) return -1;
+        position += DB_RTCM_PACK_PREFIX_LEN + bundle_length;
+        count++;
+    }
+    for (position = 0; position < length;) {
+        const size_t bundle_length = ((size_t) pack[position] << 8) | pack[position + 1U];
+        cb(pack + position + DB_RTCM_PACK_PREFIX_LEN, bundle_length, context);
+        position += DB_RTCM_PACK_PREFIX_LEN + bundle_length;
+    }
+    return count;
+}
