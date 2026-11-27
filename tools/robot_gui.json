@@ -1,0 +1,22 @@
+{
+  "_help": "Channel numbers as in the INAV Configurator Receiver tab: 1 Roll, 2 Pitch, 3 Yaw, 4 Throttle, 5 = AUX1, 6 = AUX2 ... Values in us. Check every line against the robot's Modes tab and servo mixer before driving.",
+
+  "_robot": "Robocop COWBOYH743 setup (inav_cfg/INAV_10.0.0_Robocop-COWBOYH743-e5c687e3_backup_diff.txt): aux 0 0 1 1725 2100 = ARM on CH6; aux 1 12 2 900 1100 = MANUAL and aux 2 5 2 1850 2100 = HEADING HOLD on CH7; smix 4 3 17 50 = claw servo 3 on CH11; servos 1/2 = RC throttle (1500 stop) and stabilized yaw.",
+
+  "arm":      {"channel": 6, "on_us": 2000},
+
+  "throttle": {"channel": 4, "stop_us": 1500, "forward_us": 2000, "reverse_us": 1000},
+  "yaw":      {"channel": 3, "center_us": 1500, "right_us": 2000, "left_us": 1000},
+  "drive_ms": 400,
+  "repeat_ms": 150,
+
+  "claw":     {"channel": 11, "open_us": 2000, "close_us": 1000, "pulse_ms": 500},
+
+  "modes": [
+    {"name": "Manual",       "channel": 7, "us": 1000},
+    {"name": "Rate",         "channel": 7, "us": 1500},
+    {"name": "Heading hold", "channel": 7, "us": 2000}
+  ],
+
+  "buttons": []
+}

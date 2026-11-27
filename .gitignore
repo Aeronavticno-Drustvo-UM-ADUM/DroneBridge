@@ -22,3 +22,10 @@ frontend/node_modules
 /build-codex/
 /build_esp32/
 __pycache__/
+
+# robot_gui GPS logs
+/logs/
+
+# private link secret and admin password (kept on disk, never committed)
+/link_secrets.txt
+/link_secrets.env

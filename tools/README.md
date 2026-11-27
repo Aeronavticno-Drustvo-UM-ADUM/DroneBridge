@@ -51,3 +51,71 @@ counters for every stage: serial in, RTCM in/valid/skipped, radio queued/sent/fa
 settings including text ones, and reboot use the management console, so the unit needs `mgmt_mode` 1. Opening an
 ESP32's USB port on macOS can restart the unit, so stay connected while you watch.
 Tests: `QT_QPA_PLATFORM=offscreen python -m unittest discover -s test -p "test_dbconsole*.py"`.
+
+# Robot control window
+
+`robot_gui.py` drives and watches an INAV robot through the DroneBridge ground unit on USB (needs `PySide6`,
+`pymavlink`, `pyserial`; all are in `~/venv-mav`). `robot_link.py` is the same link without a window.
+
+```sh
+~/venv-mav/bin/python tools/robot_gui.py /dev/cu.usbmodem1134101
+~/venv-mav/bin/python tools/robot_link.py /dev/cu.usbmodem1134101 status
+~/venv-mav/bin/python tools/robot_link.py /dev/cu.usbmodem1134101 set 9 2000 500    # CH9 = 2000 us for 0.5 s
+QT_QPA_PLATFORM=offscreen python -m unittest discover -s test -p test_robot_gui.py -v
+```
+
+Nothing is streamed continuously. Every command sets RC channels on the robot for a limited time (INAV ADUM
+commands 61300/61301, see INAV `lib/main/MAVLink/ADUM_DIALECT.md`), on top of the pilot's RC link:
+
+- Drive: hold W/A/S/D or the arrows. Each packet lasts 400 ms and is repeated every 150 ms only while a key is
+  held, and a released key is released on the robot at once. Lost packets, a lost window focus or a crashed PC
+  stop the robot within 0.4 s.
+- Claw: a click is one pulse (500 ms); hold Q/E to keep it moving.
+- ARM and modes hold their aux channel while the window's 1 Hz heartbeat reaches the robot; 3 s without it, the
+  pilot's switches apply again.
+- Space or Esc is STOP: every channel back to the pilot. DISARM also sends the standard MAVLink disarm.
+- The pilot's transmitter wins: moving a commanded stick or switch drops every command for 2 s, and an RC
+  failsafe drops everything for good. Without the pilot's RC link the robot refuses all commands.
+
+GPS: the window shows the robot's GPS from its ADUM_GPS_PVT messages (robot INAV `mavlink_adum_gps_pvt = ON`):
+fix (green RTK fixed, orange RTK float/DGPS, red no 3D fix), satellites and pDOP, horizontal/vertical/speed
+accuracy, the update rate, and the last 60 s (share of time in RTK fixed and RTK, min/avg/max horizontal
+accuracy). Without ADUM_GPS_PVT it falls back to standard GPS_RAW_INT (no RTK state).
+
+GPS map + log tab: the track in metres around the robot (no map tiles, works offline; wheel zoom, drag, double
+click = fit), coloured by fix type, with the receiver's accuracy circle and the CEP95 circle of the last 60 s. Next to
+it: fix and accuracy now, time per fix type, time to first 3D / RTK float / RTK fixed, RTK fixed losses, the scatter
+of the last 60 s (CEP50, CEP95, 2DRMS, standard deviation; the real precision only while standing still) and the
+reported horizontal accuracy of the last 120 s. "Start log" writes every ADUM_GPS_PVT solution to `logs/gps_*.csv`, the
+track to `logs/gps_*.gpx` (Google Earth, QGIS) and, if ticked, all received MAVLink to `logs/gps_*.tlog` (Mission
+Planner / QGC replay); `--log` starts it at connect. Positions travel in 1e-7 degrees, about 1 cm, so scatter below
+about 1 cm is rounding. Code: `gps_track.py` (statistics, logging), `gps_widgets.py` (tab); tests
+`QT_QPA_PLATFORM=offscreen python -m unittest discover -s test -p test_gps_track.py -v`.
+
+Watch only: untick "Heartbeat (robot control)" to stop the GCS heartbeat and all commands, e.g. to watch the GPS
+with the ESP32 ground unit (`/dev/cu.usbserial-594E0022891`, 460800). The robot has no RC receiver, so its RC link
+is that heartbeat: without it the robot cannot arm, and an armed robot disarms (failsafe) after about 2 s.
+`--sysid N` picks the robot (default 1); other vehicles on the same radio are ignored.
+
+Channel numbers and values are in `robot_gui.json`, in INAV's Receiver tab order (1 Roll, 2 Pitch, 3 Yaw,
+4 Throttle, 5 = AUX1). Check them against the robot's Modes tab and servo mixer before driving. "Throttle stop =
+pilot's CH now" takes the stop value from the pilot's throttle while nothing is commanded.
+
+# RTK dashboard
+
+`rtk_dashboard.py` runs in a terminal on the DroneBridge base's USB port (profile `base-c3-usb-mavlink`, MAVLink on
+USB). It sends RTK corrections up as GPS_RTCM_DATA and shows what comes back: the base and robot heartbeats, the
+robot's arm state and battery, its GPS from ADUM_GPS_PVT (fix incl. RTK float/fixed, satellites, accuracy, rate,
+whether corrections are used, the last 60 s), the RTCM sent (frames, bytes/s, message types) and STATUSTEXT. It
+never sends a GCS heartbeat, so it can not act as the robot's RC link.
+
+```sh
+~/venv-mav/bin/python tools/rtk_dashboard.py /dev/cu.usbmodem113101                        # synthetic RTCM (path test)
+~/venv-mav/bin/python tools/rtk_dashboard.py /dev/cu.usbmodem113101 --base /dev/cu.usbserial-XXXX   # real base receiver
+~/venv-mav/bin/python tools/rtk_dashboard.py /dev/cu.usbmodem113101 --file base.rtcm       # replay a recording
+~/venv-mav/bin/python tools/rtk_dashboard.py /dev/cu.usbmodem113101 --no-rtcm --once       # one snapshot, no RTCM
+~/venv-mav/bin/python -m unittest discover -s test -p test_rtk_dashboard.py -v
+```
+
+The synthetic source (RTCM 1005 + filler once a second) only proves the path; it gives no RTK fix. On the AIR the
+management `status` shows `rtcm_output` advancing and the `gnss_cfg` state of the F9P setup.
