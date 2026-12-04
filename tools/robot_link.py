@@ -54,10 +54,29 @@ COPTER_MODES = {0: "STABILIZE", 1: "ACRO", 2: "ALT_HOLD", 3: "AUTO", 4: "GUIDED"
                 9: "LAND", 16: "POSHOLD", 17: "BRAKE", 18: "THROW"}
 PLANE_MODES = {0: "MANUAL", 2: "STABILIZE", 4: "ACRO", 5: "FBWA", 6: "FBWB", 7: "CRUISE", 10: "AUTO", 11: "RTL",
                12: "LOITER", 13: "TAKEOFF", 15: "GUIDED", 26: "AUTOLAND"}
+MISSION_STATES = {0: "unknown", 1: "no mission", 2: "not started", 3: "active", 4: "paused", 5: "complete"}
 GPS_FIX = {0: "no GPS", 1: "no fix", 2: "2D", 3: "3D", 4: "DGPS", 5: "RTK float", 6: "RTK fixed", 7: "static",
            8: "PPP"}
 # Telemetry asked for on connect (message id: rate Hz), all standard INAV streams
-STREAMS = {1: 2, 30: 5, 24: 2, 33: 2, 65: 5, 74: 2}   # SYS_STATUS ATTITUDE GPS_RAW_INT GLOBAL_POS RC_CHANNELS VFR_HUD
+# Telemetry rates asked from the robot (Hz; -1 = off). INAV takes MAV_CMD_SET_MESSAGE_INTERVAL for these, up to 50 Hz,
+# and forgets them at every reboot, so they are asked again after one (and every STREAMS_REPEAT_S anyway).
+# ADUM_GPS_PVT is not in the list: INAV sends it once per GPS solution (10 Hz).
+STREAMS = {
+    30: 20,     # ATTITUDE: roll/pitch/yaw and the gyro rates (heading analysis)
+    33: 10,     # GLOBAL_POSITION_INT: INAV's own position, velocity and heading
+    65: 10,     # RC_CHANNELS: the commanded channels (throttle, yaw, modes, NAV WP)
+    0: 2,       # HEARTBEAT: armed, mode
+    42: 2,      # MISSION_CURRENT: mission progress
+    74: 2,      # VFR_HUD: ground speed, heading, throttle
+    1: 1,       # SYS_STATUS: battery, sensor health
+    2: 1,       # SYSTEM_TIME: FC uptime, shows reboots in the log
+    24: 1,      # GPS_RAW_INT: fallback when the robot sends no ADUM_GPS_PVT
+    49: -1,     # GPS_GLOBAL_ORIGIN: not needed
+    147: -1,    # BATTERY_STATUS: SYS_STATUS has the battery
+    29: -1,     # SCALED_PRESSURE
+    245: -1,    # EXTENDED_SYS_STATE
+}
+STREAMS_REPEAT_S = 20.0
 
 
 def decode_pvt(payload: bytes) -> dict:
@@ -153,11 +172,22 @@ class RobotLink:
         # Called from the reader thread with (monotonic time, wall time, decoded ADUM_GPS_PVT) for every solution of
         # the robot, e.g. for logging and the track map. A listener must be quick and must not raise.
         self.pvt_listeners: list = []
+        # Called from the reader thread with every standard message of the robot (e.g. the mission protocol,
+        # mission.MissionClient). A listener must be quick and must not raise.
+        self.msg_listeners: list = []
+        # Called with the packed frame (bytes) of every message this side sends, e.g. for the .tlog. Runs under the
+        # write lock: must be quick and must not raise.
+        self.sent_listeners: list = []
+        self.conn.mav.set_send_callback(self._on_sent)
         self.acks = collections.deque(maxlen=50)
         self.ack_event = threading.Condition(self.lock)
         self.rx_frames = 0
         self.last_rx = 0.0
         self.streams_requested = False
+        self.streams_last = 0.0             # monotonic time of the last stream request
+        self.streams_reason = ""            # why the last request was sent (shown in the snapshot)
+        self.last_robot_hb: float | None = None
+        self.last_boot_ms: int | None = None
         self.running = True
         # Off = watch only. A robot without RC receiver uses this heartbeat as its RC link: off means it cannot
         # arm, and an armed robot fails safe 2 s later. Held channels also end 3 s after the last heartbeat.
@@ -183,6 +213,15 @@ class RobotLink:
         with self.write_lock:
             func(*args)
 
+    def _on_sent(self, msg) -> None:
+        """pymavlink send callback: hand the frame just sent to the sent listeners."""
+        frame = bytes(msg.get_msgbuf())
+        for listener in list(self.sent_listeners):
+            try:
+                listener(frame)
+            except Exception:  # noqa: BLE001 - logging must never break sending
+                pass
+
     def _heartbeat_loop(self) -> None:
         """Send the GCS heartbeat twice a second. The robot keeps held channels only while it arrives, and a robot
         without RC receiver uses it as its RC link (failsafe 2 s after the last one)."""
@@ -192,6 +231,9 @@ class RobotLink:
                 if self.heartbeat_enabled:
                         self._send(self.conn.mav.heartbeat_send, mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID, 0, 0,
                                mav.MAV_STATE_ACTIVE)
+                # Requests can be lost on the radio: repeat them now and then while the robot is heard
+                if self.streams_requested and time.monotonic() - self.streams_last > STREAMS_REPEAT_S:
+                    self._request_streams_async("periodic")
             except Exception:  # noqa: BLE001 - port gone; the reader reports it
                 pass
             for _ in range(5):
@@ -234,9 +276,16 @@ class RobotLink:
                     return
                 self.target_component = msg.get_srcComponent()
                 self.vehicle_type = msg.type
-            if not self.streams_requested:
-                self.streams_requested = True
-                threading.Thread(target=self.request_streams, daemon=True).start()
+            # First heartbeat, or the robot is back after a gap (reboot, link loss): ask for the rates again
+            back = self.last_robot_hb is not None and now - self.last_robot_hb > 3.0
+            self.last_robot_hb = now
+            if not self.streams_requested or back:
+                self._request_streams_async("robot heard" if not self.streams_requested else "robot back after a gap")
+        if kind == "SYSTEM_TIME" and src == self.target_system:
+            # The FC's uptime going backwards = it rebooted and forgot the requested rates
+            if self.last_boot_ms is not None and msg.time_boot_ms + 2000 < self.last_boot_ms:
+                self._request_streams_async("robot rebooted")
+            self.last_boot_ms = msg.time_boot_ms
         if self.target_system is not None and src not in (self.target_system,) and kind not in ("RADIO_STATUS",):
             return  # another vehicle or the DroneBridge unit itself
         with self.lock:
@@ -248,6 +297,11 @@ class RobotLink:
             elif kind == "COMMAND_ACK":
                 self.acks.append((now, msg.command, msg.result, getattr(msg, "result_param2", 0)))
                 self.ack_event.notify_all()
+        for listener in list(self.msg_listeners):
+            try:
+                listener(msg)
+            except Exception:  # noqa: BLE001 - a broken listener must not stop the telemetry
+                pass
 
     def _handle_adum(self, msg, now: float) -> None:
         """Decode the ADUM messages the common dialect does not know, after checking their CRC."""
@@ -288,10 +342,22 @@ class RobotLink:
             self.adum[msgid] = (now, decoded)
 
     def request_streams(self) -> None:
-        """Ask the robot for the telemetry the window shows (standard SET_MESSAGE_INTERVAL)."""
+        """Ask the robot for the rates in STREAMS (standard SET_MESSAGE_INTERVAL; interval -1 switches one off)."""
         for msgid, hz in STREAMS.items():
-            self.command_long(CMD_SET_MESSAGE_INTERVAL, msgid, 1e6 / hz)
-            time.sleep(0.05)
+            if not self.running:
+                return
+            self.command_long(CMD_SET_MESSAGE_INTERVAL, msgid, 1e6 / hz if hz > 0 else -1)
+            time.sleep(0.03)
+
+    def _request_streams_async(self, reason: str) -> None:
+        """Send the stream requests from a helper thread (never from the reader), at most once per 2 s."""
+        now = time.monotonic()
+        if now - self.streams_last < 2.0:
+            return
+        self.streams_requested = True
+        self.streams_last = now
+        self.streams_reason = reason
+        threading.Thread(target=self.request_streams, name="robot-streams", daemon=True).start()
 
     # -- commands --------------------------------------------------------------------------------------------
     def command_long(self, command: int, *params: float) -> None:
@@ -388,6 +454,11 @@ class RobotLink:
                             "lat": gps.lat / 1e7, "lon": gps.lon / 1e7,
                             "h_acc_cm": h_acc / 10 if h_acc else None, "v_acc_cm": v_acc / 10 if v_acc else None,
                             "pdop": None if gps.eph == 65535 else gps.eph / 100, "s_acc_cms": None}
+        current = self.get("MISSION_CURRENT")
+        if current is not None:
+            # seq is 0-based; INAV fills total and mission_state (MAVLink 2 extensions)
+            state["mission"] = {"seq": current.seq, "total": getattr(current, "total", None),
+                                "state": MISSION_STATES.get(getattr(current, "mission_state", 0), "unknown")}
         vfr = self.get("VFR_HUD")
         if vfr is not None:
             state["speed"] = vfr.groundspeed
