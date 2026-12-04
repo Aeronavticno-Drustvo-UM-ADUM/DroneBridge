@@ -1,7 +1,7 @@
 {
   "version": 1,
-  "name": "air-c6-uart",
-  "target": "esp32c6",
+  "name": "air-c3-xiao-rtcm",
+  "target": "esp32c3",
   "role": "air",
   "link_group": "field-link-1",
   "build": {
@@ -12,22 +12,22 @@
     "phy": "lr250k"
   },
   "runtime": {
-    "wifi_hostname": "db-air",
+    "wifi_hostname": "db-air-robot",
     "esp32_mode": 4,
     "wifi_chan": 6,
     "wifi_en_gn": 0,
     "espnow_v2": 1,
     "espnow_air2air": 1,
     "baud": 230400,
-    "gpio_tx": 19,
-    "gpio_rx": 20,
+    "gpio_tx": 10,
+    "gpio_rx": 9,
     "gpio_rts": 0,
     "gpio_cts": 0,
     "proto": 4,
     "trans_pack_size": 200,
     "serial_timeout": 5,
     "rtcm_en": 1,
-    "rtcm_gpio_tx": 16,
+    "rtcm_gpio_tx": 20,
     "rtcm_baud": 115200,
     "mgmt_mode": 1,
     "mgmt_baud": 115200,
@@ -46,5 +46,5 @@
     "rover_sysid": 11,
     "plane_sysid": 21
   },
-  "notes": "UART1 TX19/RX20 to flight-controller MAVLink. UART0 TX16 to GNSS rover RTCM input. USB console for management. Identity fields document external devices. AIR-to-AIR reception enabled for rover/plane MAVLink traffic; verify source and destination IDs at the consumer."
+  "notes": "Seeed XIAO ESP32-C3 as the robot AIR (INAV EVIS_FC). MAVLink UART1 230400 to INAV UART2 (serial 1 256 ... 230400): D9/GPIO9 RX <- FC UART2 TX (PA2), D10/GPIO10 TX -> FC UART2 RX (PA3), verified with live MAVLink 2026-12-04. RTCM UART0 TX D7/GPIO20 -> F9P UART1 RX at 115200; D6/GPIO21 is F9P UART1 TX (measured, unused by this firmware). GPIO9 is also the XIAO BOOT button: the firmware disables the button functions when GPIO9 is a serial pin. Built from 6b807de (before gnss_cfg). USB console for management."
 }

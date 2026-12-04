@@ -49,7 +49,7 @@ class ProfileTests(unittest.TestCase):
 
     def setUp(self):
         """Load a fresh, secret-free AIR profile for each test."""
-        self.source = dbctl.ROOT / "profiles/air-c6-uart.json"
+        self.source = dbctl.ROOT / "profiles/air-c3-xiao-rtcm.json"
         self.profile = dbctl.read_profile(self.source)
 
     def invalid(self, profile, message):
@@ -85,7 +85,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_pin_conflict_and_reserved(self):
         """Duplicate, USB and flash-reserved pins are rejected."""
-        for pin, message in [(19, "conflicts"), (12, "USB pins"), (25, "reserved")]:
+        for pin, message in [(10, "conflicts"), (18, "USB pins"), (14, "reserved")]:
             profile = copy.deepcopy(self.profile)
             profile["runtime"]["rtcm_gpio_tx"] = pin
             self.invalid(profile, message)
@@ -145,7 +145,7 @@ class ProfileTests(unittest.TestCase):
     def test_defaults_no_secrets(self):
         """Build inputs specify actual transports without carrying runtime keys."""
         content = dbctl.sdkconfig_defaults(self.profile)
-        self.assertIn('CONFIG_IDF_TARGET="esp32c6"', content)
+        self.assertIn('CONFIG_IDF_TARGET="esp32c3"', content)
         self.assertIn("CONFIG_DB_RTCM_UART=y", content)
         self.assertIn("CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y", content)
         self.assertNotIn("DB_FIELD_LINK_SECRET", content)
@@ -172,7 +172,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_c3_pin_limit(self):
         """A C6-valid GPIO must still fail on a selected C3 target."""
-        profile = dbctl.read_profile(dbctl.ROOT / "profiles/base-c3-dualuart.json")
+        profile = dbctl.read_profile(dbctl.ROOT / "profiles/base-c3-xiao-wroom.json")
         profile["runtime"]["gpio_rx"] = 22
         self.invalid(profile, "reserved GPIO on esp32c3")
 
@@ -185,8 +185,8 @@ class ProfileTests(unittest.TestCase):
 
     def test_management_pin_conflict(self):
         """A separate management UART still needs pins separate from RTCM output."""
-        profile = dbctl.read_profile(dbctl.ROOT / "profiles/monitor-c3-usb-uart-mgmt.json")
-        profile["runtime"]["mgmt_gpio_rx"] = profile["runtime"]["mgmt_gpio_tx"]
+        profile = dbctl.read_profile(dbctl.ROOT / "profiles/gnd-c3-xiao-usb.json")
+        profile["runtime"].update(mgmt_mode=2, mgmt_uart=0, mgmt_gpio_rx=21, mgmt_gpio_tx=21, mgmt_baud=115200)
         # UART0 also carries the console in this profile, so the shared-console pin rule rejects it first.
         self.invalid(profile, "GPIO conflicts|must match console pins")
 
@@ -197,7 +197,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_management_off_no_port_access(self):
         """USB data profiles never receive accidental management writes."""
-        profile = dbctl.read_profile(dbctl.ROOT / "profiles/base-c3-usb-rtcm.json")
+        profile = dbctl.read_profile(dbctl.ROOT / "profiles/gnd-c3-xiao-usb.json")
         with mock.patch.object(dbctl, "open_serial") as port:
             with self.assertRaisesRegex(dbctl.ToolError, "Management is OFF"):
                 dbctl.manage(profile, self.source, "fake", 115200, "config", False)
@@ -208,7 +208,7 @@ class ProfileTests(unittest.TestCase):
         profile = copy.deepcopy(self.profile)
         profile["build"].update(console="uart", rtcm_uart=False)
         profile["runtime"]["rtcm_en"] = 0
-        profile["runtime"]["gpio_tx"], profile["runtime"]["gpio_rx"] = 19, 20
+        profile["runtime"]["gpio_tx"], profile["runtime"]["gpio_rx"] = 5, 4
         dbctl.validate_profile(profile)
 
     def test_console_none_rejected(self):
@@ -274,9 +274,9 @@ class ProtocolTests(unittest.TestCase):
 
     def test_config_roundtrip(self):
         """Config writes, commits, verifies nonsecret readback and then reboots."""
-        source = dbctl.ROOT / "profiles/air-c6-uart.json"
+        source = dbctl.ROOT / "profiles/air-c3-xiao-rtcm.json"
         profile = dbctl.read_profile(source)
-        replies = [{"target": "esp32c6"}, {}, {}, {"config": profile["runtime"]}, {}]
+        replies = [{"target": "esp32c3"}, {}, {}, {"config": profile["runtime"]}, {}]
         chunks = [b"DBCTL " + json.dumps(dict(reply, id=index, ok=True)).encode() + b"\n" for index, reply in enumerate(replies, 1)]
         port = FakePort(chunks)
         with mock.patch.object(dbctl, "open_serial", return_value=port), mock.patch.dict(os.environ, {"DB_FIELD_LINK_SECRET": "A" * 43, "DB_DEVICE_ADMIN_PASSWORD": "admin-test-only"}):
@@ -288,9 +288,9 @@ class ProtocolTests(unittest.TestCase):
 
     def test_wrong_chip_before_write(self):
         """A management target mismatch stops before configuration is sent."""
-        source = dbctl.ROOT / "profiles/air-c6-uart.json"
+        source = dbctl.ROOT / "profiles/air-c3-xiao-rtcm.json"
         profile = dbctl.read_profile(source)
-        port = FakePort([b'DBCTL {"id":1,"ok":true,"target":"esp32c3"}\n'])
+        port = FakePort([b'DBCTL {"id":1,"ok":true,"target":"esp32c6"}\n'])
         with mock.patch.object(dbctl, "open_serial", return_value=port):
             with self.assertRaisesRegex(dbctl.ToolError, "does not match"):
                 dbctl.manage(profile, source, "fake", 115200, "config", True)
@@ -311,9 +311,9 @@ class ProtocolTests(unittest.TestCase):
 
     def test_config_readback_mismatch(self):
         """A failed saved-value comparison prevents the requested reboot."""
-        source = dbctl.ROOT / "profiles/air-c6-uart.json"
+        source = dbctl.ROOT / "profiles/air-c3-xiao-rtcm.json"
         profile = dbctl.read_profile(source)
-        replies = [{"target": "esp32c6"}, {}, {}, {"config": {}}]
+        replies = [{"target": "esp32c3"}, {}, {}, {"config": {}}]
         port = FakePort([b"DBCTL " + json.dumps(dict(reply, id=index, ok=True)).encode() + b"\n" for index, reply in enumerate(replies, 1)])
         with mock.patch.object(dbctl, "open_serial", return_value=port), mock.patch.dict(os.environ, {"DB_FIELD_LINK_SECRET": "A" * 43, "DB_DEVICE_ADMIN_PASSWORD": "admin-test-only"}):
             with self.assertRaisesRegex(dbctl.ToolError, "Readback mismatch"):
@@ -377,17 +377,17 @@ class FlashSafetyTests(unittest.TestCase):
         (self.firmware / "bootloader.bin").write_bytes(b"bootloader-image")
         (self.firmware / "firmware.bin").write_bytes(b"firmware-image")
         self.files = {"0x0": "bootloader.bin", "0x8000": "partition_table/partition-table.bin", "0x10000": "firmware.bin"}
-        self.source = dbctl.ROOT / "profiles/air-c6-uart.json"
+        self.source = dbctl.ROOT / "profiles/air-c3-xiao-rtcm.json"
         self.profile = dbctl.read_profile(self.source)
         self.commands = []
-        self.chip = "Chip is ESP32-C6 (QFN40)"
+        self.chip = "Chip is ESP32-C3 (QFN32)"
         self.image = bytearray(b"\xff" * (4 * 1024 * 1024))
         self.image[0x8000:0x8000+len(self.table)] = self.table
         self.metadata()
 
     def metadata(self):
         """Regenerate flash arguments and a trusted manifest for current fixtures."""
-        arguments = {"flash_files": self.files, "extra_esptool_args": {"chip": "esp32c6"},
+        arguments = {"flash_files": self.files, "extra_esptool_args": {"chip": "esp32c3"},
                      "flash_settings": {"flash_mode": "dio", "flash_freq": "80m"}}
         (self.firmware / "flasher_args.json").write_text(json.dumps(arguments))
         hashes = {relative: hashlib.sha256((self.firmware / relative).read_bytes()).hexdigest() for relative in self.files.values()}
@@ -424,7 +424,7 @@ class FlashSafetyTests(unittest.TestCase):
 
     def test_target_mismatch_prevents_backup_and_write(self):
         """No write or backup is attempted after identifying the wrong chip."""
-        self.chip = "Chip is ESP32-C3 (QFN32)"
+        self.chip = "Chip is ESP32-C6 (QFN40)"
         with self.assertRaisesRegex(dbctl.ToolError, "Connected chip"):
             self.invoke()
         self.assertEqual(len(self.commands), 1)

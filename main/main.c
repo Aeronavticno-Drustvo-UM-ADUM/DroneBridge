@@ -710,9 +710,32 @@ void four_click_callback(void *arg, void *usr_data) {
 }
 
 /**
- * Set up the boot button GPIO to reset entire ESP32 settings and to force a reboot of the system
+ * Checks whether the boot/reset button GPIO is assigned to a serial signal (main UART, RTS/CTS, RTCM UART or
+ * management UART). Serial traffic on that pin would be decoded as button clicks and could switch the unit to
+ * access point mode, start a binding session or reset all settings while in operation.
+ * Errs on the safe side: any configured pin that matches counts, even if the current build does not use it.
+ *
+ * @return true when DB_RESET_PIN carries a serial signal and the button must not be registered.
+ */
+static bool db_reset_pin_used_by_serial(void) {
+    const uint8_t pin = (uint8_t) DB_RESET_PIN;
+    if (DB_PARAM_GPIO_TX == pin || DB_PARAM_GPIO_RX == pin) return true;
+    if (DB_PARAM_GPIO_RTS != DB_PARAM_GPIO_CTS && (DB_PARAM_GPIO_RTS == pin || DB_PARAM_GPIO_CTS == pin)) return true;
+    if (DB_PARAM_RTCM_EN && (DB_PARAM_RTCM_GPIO_TX == pin || DB_PARAM_RTCM_GPIO_RX == pin)) return true;
+    if (DB_PARAM_MGMT_MODE == 2 && (DB_PARAM_MGMT_GPIO_TX == pin || DB_PARAM_MGMT_GPIO_RX == pin)) return true;
+    return false;
+}
+
+/**
+ * Set up the boot button GPIO to reset entire ESP32 settings and to force a reboot of the system.
+ * Skipped when the button GPIO is configured as a serial pin (see db_reset_pin_used_by_serial).
  */
 void set_reset_trigger() {
+    if (db_reset_pin_used_by_serial()) {
+        ESP_LOGW(TAG, "GPIO %i is a serial pin: boot button functions (AP mode, binding, settings reset) are disabled",
+                 DB_RESET_PIN);
+        return;
+    }
     button_config_t gpio_btn_cfg = {
         .long_press_time = CONFIG_BUTTON_LONG_PRESS_TIME_MS,
         .short_press_time = CONFIG_BUTTON_SHORT_PRESS_TIME_MS,

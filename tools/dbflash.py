@@ -8,7 +8,7 @@
   python tools/dbflash.py config PROFILE PORT  write the profile's settings to a running board, then reboot it
   python tools/dbflash.py check PROFILE PORT   compare the board's settings with the profile
 
-PROFILE is a name from profiles/ (e.g. air-c6-uart). PORT is the board's own USB port. All the work is done by
+PROFILE is a name from profiles/ (e.g. air-c3-xiao-rtcm). PORT is the board's own USB port. All the work is done by
 tools/dbctl.py inside the ESP-IDF environment (IDF_EXPORT, default ~/esp/v5.4.4/esp-idf/export.sh); builds go to
 build/profiles/<profile>. Secrets come from the environment or from ~/.dronebridge-secrets.env
 (DB_FIELD_LINK_SECRET=..., DB_DEVICE_ADMIN_PASSWORD=...); they are never printed.

@@ -12,24 +12,20 @@ firmware flash preserves NVS, so compiled defaults do not replace saved settings
 
 ## Device profiles and wiring
 
-The recommended base uses two UARTs, leaving USB for management. The legacy
-USB RTCM profile preserves the existing bench wiring. New base UART wiring has
-to be tested physically before treating that path as commissioned.
+The base uses two UARTs (MAVLink to a station computer + raw RTCM3 input from the
+base GNSS), leaving USB for management. The robot GND carries MAVLink on USB.
 
 | Profile | Target | Main data | Dedicated RTCM | Management |
 | --- | --- | --- | --- | --- |
-| `base-c3-dualuart.json` | ESP32-C3 | UART1 TX0/RX1, MAVLink, 115200 | UART0 RX20, 115200, raw RTCM3 input; TX21 unused | USB |
-| `air-c6-uart.json` | ESP32-C6 | UART1 TX19/RX20, MAVLink, 115200 | UART0 TX16, 115200, raw RTCM3 output | USB |
-| `base-c3-uart.json` | ESP32-C3 | UART1 TX5/RX4, raw RTCM3, 115200 | None | USB |
-| `base-c3-usb-rtcm.json` | ESP32-C3 | USB raw RTCM3, protocol 6 | None | OFF |
-| `monitor-c3-usb.json` | ESP32-C3 | USB MAVLink | None | OFF |
-| `monitor-c3-usb-uart-mgmt.json` | ESP32-C3 | USB MAVLink | None | UART0 TX21/RX20, 115200 |
+| `base-c3-xiao-wroom.json` | ESP32-C3 (XIAO) | UART1 TX5/RX4 (D3/D2), MAVLink, 230400 | UART0 RX20 (D7), 115200, raw RTCM3 input; TX21 unused | USB |
+| `gnd-c3-xiao-usb.json` | ESP32-C3 (XIAO) | USB MAVLink | None | OFF |
+| `air-c3-xiao-rtcm.json` | ESP32-C3 (XIAO) | UART1 TX10/RX9 (D10/D9), MAVLink, 230400 | UART0 TX20 (D7), 115200, raw RTCM3 output | USB |
 
 The AIR profile enables `espnow_air2air=1` so rover AIR-originated MAVLink can
 reach the plane AIR receiver. Verify the expected source/destination IDs at the
 flight controller; enabling reception is not proof of correct message routing.
-Monitor profiles use `monitor_rx_all=1` to observe GND-originated traffic while
-suppressing local control/RTCM execution.
+`monitor_rx_all=1` (monitor role only) observes GND-originated traffic while
+suppressing local control/RTCM execution; no shipped profile uses it.
 
 All examples use channel 6, ESP-NOW v2, the same `link_group` and the same link
 secret environment reference. Keep these matched when cloning profiles for more
@@ -61,7 +57,7 @@ IDF environment:
 
 ```powershell
 . C:\Espressif\tools\Microsoft.v5.4.4.PowerShell_profile.ps1
-python tools/dbctl.py validate profiles/base-c3-dualuart.json
+python tools/dbctl.py validate profiles/base-c3-xiao-wroom.json
 ```
 
 On this Mac the installed environment uses Python 3.12. Put that environment
@@ -70,7 +66,7 @@ before a newer Homebrew Python when sourcing IDF:
 ```sh
 export PATH="$HOME/.espressif/python_env/idf5.4_py3.12_env/bin:/opt/homebrew/opt/python@3.12/libexec/bin:/opt/homebrew/bin:$PATH"
 source "$HOME/esp/v5.4.4/esp-idf/export.sh"
-python tools/dbctl.py validate profiles/air-c6-uart.json
+python tools/dbctl.py validate profiles/air-c3-xiao-rtcm.json
 ```
 
 No secret is included in the example profiles. Set `DB_FIELD_LINK_SECRET` to
@@ -108,9 +104,9 @@ firmware builds concurrently: the existing frontend build uses a shared
 `frontend/build` directory even when firmware build directories differ.
 
 ```sh
-python tools/dbctl.py validate profiles/air-c6-uart.json
-python tools/dbctl.py build profiles/air-c6-uart.json
-python tools/dbctl.py flash profiles/air-c6-uart.json --port /dev/cu.usbmodem11201
+python tools/dbctl.py validate profiles/air-c3-xiao-rtcm.json
+python tools/dbctl.py build profiles/air-c3-xiao-rtcm.json
+python tools/dbctl.py flash profiles/air-c3-xiao-rtcm.json --port AIR_PORT
 ```
 
 Use the currently enumerated port, not a stale port from this example. Close
@@ -135,11 +131,11 @@ For a device running management-capable firmware, read its state first, then
 stage, save, verify non-secret readback and reboot:
 
 ```sh
-python tools/dbctl.py status profiles/air-c6-uart.json --port /dev/cu.usbmodem11201
-python tools/dbctl.py readback profiles/air-c6-uart.json --port /dev/cu.usbmodem11201
-python tools/dbctl.py config profiles/air-c6-uart.json --port /dev/cu.usbmodem11201 --reboot
-python tools/dbctl.py readback profiles/air-c6-uart.json --port /dev/cu.usbmodem11201
-python tools/dbctl.py status profiles/air-c6-uart.json --port /dev/cu.usbmodem11201
+python tools/dbctl.py status profiles/air-c3-xiao-rtcm.json --port AIR_PORT
+python tools/dbctl.py readback profiles/air-c3-xiao-rtcm.json --port AIR_PORT
+python tools/dbctl.py config profiles/air-c3-xiao-rtcm.json --port AIR_PORT --reboot
+python tools/dbctl.py readback profiles/air-c3-xiao-rtcm.json --port AIR_PORT
+python tools/dbctl.py status profiles/air-c3-xiao-rtcm.json --port AIR_PORT
 ```
 
 `config_set` stages a complete candidate configuration. `config_save` validates
@@ -164,9 +160,9 @@ namespaces**, after preserving its full backup. It removes any other saved NVS
 state, including Wi-Fi/BT or application keys not included in the profile.
 
 ```sh
-python tools/dbctl.py prepare profiles/base-c3-dualuart.json
-python tools/dbctl.py build profiles/base-c3-dualuart.json
-python tools/dbctl.py flash profiles/base-c3-dualuart.json --port BASE_PORT --factory-provision-nvs
+python tools/dbctl.py prepare profiles/base-c3-xiao-wroom.json
+python tools/dbctl.py build profiles/base-c3-xiao-wroom.json
+python tools/dbctl.py flash profiles/base-c3-xiao-wroom.json --port BASE_PORT --factory-provision-nvs
 ```
 
 `prepare` uses the official IDF 5.4.4 NVS generator to produce `nvs.csv` and a
@@ -176,9 +172,9 @@ one key in existing NVS. The factory flag still performs the full backup and
 partition checks before writing. Delete unneeded generated secret artifacts
 according to the operator's local data handling policy.
 
-The current legacy USB bench path can be provisioned with
-`profiles/base-c3-usb-rtcm.json`, but that profile deliberately has management
-OFF. Do not expect a DBCTL response on its USB data port.
+The USB ground unit `profiles/gnd-c3-xiao-usb.json` carries MAVLink on its USB
+port, so it deliberately has management OFF. Do not expect a DBCTL response on
+its USB data port.
 
 ## Test-day acceptance, one stage at a time
 
@@ -230,8 +226,8 @@ OFF. Do not expect a DBCTL response on its USB data port.
 Capture periodic diagnostic snapshots through management independently of data:
 
 ```sh
-python tools/dbctl.py trace profiles/air-c6-uart.json --port AIR_PORT --duration 60 --interval 1 > air-trace.jsonl
-python tools/dbctl.py trace profiles/base-c3-dualuart.json --port BASE_PORT --duration 60 --interval 1 > base-trace.jsonl
+python tools/dbctl.py trace profiles/air-c3-xiao-rtcm.json --port AIR_PORT --duration 60 --interval 1 > air-trace.jsonl
+python tools/dbctl.py trace profiles/base-c3-xiao-wroom.json --port BASE_PORT --duration 60 --interval 1 > base-trace.jsonl
 ```
 
 Each sample contains a host timestamp and a redacted status snapshot. The final
@@ -253,7 +249,7 @@ The request/response framing is one UTF-8 JSON object per line:
 
 ```text
 DBCTL {"id":1,"cmd":"hello"}
-DBCTL {"id":1,"ok":true,"target":"esp32c6",...}
+DBCTL {"id":1,"ok":true,"target":"esp32c3",...}
 ```
 
 Supported firmware commands are `hello`, `status`, `config_get`, `config_set`,

@@ -1,8 +1,8 @@
 {
   "version": 1,
-  "name": "base-c3-usb-rtcm",
+  "name": "gnd-c3-xiao-usb",
   "target": "esp32c3",
-  "role": "base",
+  "role": "monitor",
   "link_group": "field-link-1",
   "build": {
     "board": "generic",
@@ -12,7 +12,7 @@
     "phy": "lr250k"
   },
   "runtime": {
-    "wifi_hostname": "db-base",
+    "wifi_hostname": "db-gnd-robot",
     "esp32_mode": 5,
     "wifi_chan": 6,
     "wifi_en_gn": 0,
@@ -23,7 +23,7 @@
     "gpio_rx": 4,
     "gpio_rts": 0,
     "gpio_cts": 0,
-    "proto": 6,
+    "proto": 4,
     "trans_pack_size": 576,
     "serial_timeout": 20,
     "rtcm_en": 0,
@@ -44,5 +44,5 @@
     "rover_sysid": 11,
     "plane_sysid": 21
   },
-  "notes": "Legacy bench path: USB raw RTCM3 data, protocol6; management OFF. USB cannot also carry management. Use factory NVS provisioning or REST configuration. External sysIDs metadata only."
+  "notes": "Seeed XIAO ESP32-C3 (MAC 1c:db:d4:ea:d9:4c) as the robot GND on the computer's USB: MAVLink both ways (robot_gui.py, rtk_dashboard.py, GCS). Pairs with air-c3-xiao-rtcm (field-link-1). UART0 console on GPIO21/20 (log only), management OFF: provision with --factory-provision-nvs. Built from 6b807de."
 }

@@ -10,7 +10,7 @@ acceptance checks.
 
 ```sh
 python tools/dbctl.py --help
-python tools/dbctl.py validate profiles/base-c3-dualuart.json
+python tools/dbctl.py validate profiles/base-c3-xiao-wroom.json
 python -m unittest discover -s test -p test_profile_tool.py -v
 ```
 
@@ -103,7 +103,7 @@ pilot's CH now" takes the stop value from the pilot's throttle while nothing is 
 
 # RTK dashboard
 
-`rtk_dashboard.py` runs in a terminal on the DroneBridge base's USB port (profile `base-c3-usb-mavlink`, MAVLink on
+`rtk_dashboard.py` runs in a terminal on the DroneBridge base's USB port (profile `gnd-c3-xiao-usb`, MAVLink on
 USB). It sends RTK corrections up as GPS_RTCM_DATA and shows what comes back: the base and robot heartbeats, the
 robot's arm state and battery, its GPS from ADUM_GPS_PVT (fix incl. RTK float/fixed, satellites, accuracy, rate,
 whether corrections are used, the last 60 s), the RTCM sent (frames, bytes/s, message types) and STATUSTEXT. It
@@ -118,4 +118,4 @@ never sends a GCS heartbeat, so it can not act as the robot's RC link.
 ```
 
 The synthetic source (RTCM 1005 + filler once a second) only proves the path; it gives no RTK fix. On the AIR the
-management `status` shows `rtcm_output` advancing and the `gnss_cfg` state of the F9P setup.
+management `status` shows `rtcm_output` advancing.
