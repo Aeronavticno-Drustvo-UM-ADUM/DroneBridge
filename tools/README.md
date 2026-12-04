@@ -92,6 +92,25 @@ Planner / QGC replay); `--log` starts it at connect. Positions travel in 1e-7 de
 about 1 cm is rounding. Code: `gps_track.py` (statistics, logging), `gps_widgets.py` (tab); tests
 `QT_QPA_PLATFORM=offscreen python -m unittest discover -s test -p test_gps_track.py -v`.
 
+Mission tab: waypoints for INAV NAV WP, sent with the standard MAVLink mission protocol through the ground unit.
+- Make points: "Point at robot" (its RTK position), shapes from the last point or the robot (line, square,
+  rectangle, zigzag, circle, figure 8; size, width, lanes, curve step, start direction, turn right/left), or the map
+  tool: "click adds point" (right click removes) or "draw path". A drawn path keeps only its bends (tolerance, default
+  5 cm), never two points closer than 1.5 x nav_wp_radius, and can split long straight stretches. Undo, Save / Load
+  (`logs/missions/*.json`).
+- How sparse: INAV drives straight to each point and counts it reached inside `nav_wp_radius`. Straight stretches need
+  only their ends, curves a point every 0.5 - 1 m; points closer than 1.5 x the radius are reached at once. The tab
+  warns about that, more than 120 points, and a first point beyond `nav_wp_max_safe_distance`. Set the tab's radius to
+  the robot's `nav_wp_radius` (cm / 100).
+- "Send to robot" (disarmed only) replaces the robot's mission and reads it back; "Read back", "Clear on robot". The
+  mission lives in the FC's RAM (gone after a reboot).
+- "Start mission" (armed, 3D fix, the points sent): optionally drives forward a few cm to find the heading (needed
+  without a compass, INAV `ahrs_gps_yaw_dist_cm` > 0), then holds CH7 = 1500 (MANUAL blocks NAV WP) and CH12 = NAV WP
+  on, and checks that the robot reports AUTO / mission active; otherwise switches NAV WP off and says why. "Pause" =
+  NAV WP off. STOP releases everything (CH12 rests at 1500 = off). The robot's current point is shown on the map.
+- Code: `mission.py` (geometry, checks, files, protocol), `mission_widgets.py` (tab); channels in `robot_gui.json`
+  "mission"; tests `QT_QPA_PLATFORM=offscreen python -m unittest discover -s test -p test_mission.py -v`.
+
 Watch only: untick "Heartbeat (robot control)" to stop the GCS heartbeat and all commands, e.g. to watch the GPS
 with the ESP32 ground unit (`/dev/cu.usbserial-594E0022891`, 460800). The robot has no RC receiver, so its RC link
 is that heartbeat: without it the robot cannot arm, and an armed robot disarms (failsafe) after about 2 s.

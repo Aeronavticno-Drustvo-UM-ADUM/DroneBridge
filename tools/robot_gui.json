@@ -18,5 +18,9 @@
     {"name": "Heading hold", "channel": 7, "us": 2000}
   ],
 
-  "buttons": []
+  "buttons": [],
+
+  "_mission": "Mission tab: NAV WP on CH12 (INAV aux 3 28 7 1700 2100, rests at 1500 = off). While it runs, CH7 is held at mode_us (1500 = neither MANUAL nor HEADING HOLD; MANUAL blocks NAV WP). wp_radius_m must equal the robot's nav_wp_radius (cm / 100).",
+  "mission": {"channel": 12, "on_us": 2000, "off_us": 1000, "mode_channel": 7, "mode_us": 1500,
+              "wp_radius_m": 0.1, "heading_drive_cm": 30, "heading_drive_speed_pct": 30}
 }

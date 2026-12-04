@@ -14,8 +14,11 @@ Nothing is a continuous stream. Every command sets RC channels on the robot for 
   - Space or Esc = STOP: every channel back to the pilot at once. The pilot's transmitter always wins:
     moving a commanded stick or switch drops all commands for 2 s.
 Channel numbers and values come from robot_gui.json (INAV Receiver tab order: 1 Roll 2 Pitch 3 Yaw 4 Throttle 5 AUX1).
-GPS tab: track map in metres, fix type and accuracy, precision (CEP50/CEP95/2DRMS), time to fix, and logging of every
-ADUM_GPS_PVT solution to logs/ (CSV + GPX, optionally a .tlog of all MAVLink). --log starts logging at connect.
+GPS tab: track map in metres, fix type and accuracy, precision (CEP50/CEP95/2DRMS), time to fix.
+Mission tab: make waypoints, send / read back, start and pause NAV WP (mission_widgets.py).
+Logging (default, --no-log turns it off): every connection writes logs/session_<time>/ with mavlink.tlog (everything
+received and sent, timestamped; QGC / Mission Planner / pymavlink read it), gps.csv + gps.gpx (every ADUM_GPS_PVT
+solution), events.txt (every line of the message window) and a mission_<time>.json for every mission sent.
 """
 from __future__ import annotations
 
@@ -33,10 +36,14 @@ import robot_link  # noqa: E402
 try:
     from PySide6 import QtCore, QtGui, QtWidgets
     import gps_widgets  # noqa: E402  (needs PySide6)
+    import mission_widgets  # noqa: E402  (needs PySide6)
 except ImportError:  # pragma: no cover - reported in main()
-    QtCore = QtGui = QtWidgets = gps_widgets = None
+    QtCore = QtGui = QtWidgets = gps_widgets = mission_widgets = None
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "robot_gui.json"
+# NAV WP on CH12 (INAV aux 3 28 7 1700 2100); CH7 1500 is neither MANUAL nor HEADING HOLD (MANUAL blocks NAV WP)
+DEFAULT_MISSION = {"channel": 12, "on_us": 2000, "off_us": 1000, "mode_channel": 7, "mode_us": 1500,
+                   "wp_radius_m": 1.0, "heading_drive_cm": 30, "heading_drive_speed_pct": 30}
 SITL_PORT = "tcp:127.0.0.1:5764"
 GREEN, RED, ORANGE, GREY = "#2e9e4f", "#d64545", "#d98a1c", "#888888"
 DRIVE_KEYS = {
@@ -66,6 +73,15 @@ def load_config(path: Path) -> dict:
         robot_link.check_channel_command([(mode["channel"], mode["us"])], 0)
     for button in config.get("buttons", []):
         robot_link.check_channel_command([(button["channel"], button["us"])], int(button["ms"]))
+    m = config.setdefault("mission", dict(DEFAULT_MISSION))
+    for key, value in DEFAULT_MISSION.items():
+        m.setdefault(key, value)
+    robot_link.check_channel_command([(m["mode_channel"], m["mode_us"]), (m["channel"], m["on_us"])], 0)
+    robot_link.check_channel_command([(m["channel"], m["off_us"])], 0)
+    if m["channel"] <= 4 or m["mode_channel"] <= 4:
+        raise ValueError("mission: NAV WP and mode channels must be aux channels (5 or higher)")
+    if not 0.1 <= float(m["wp_radius_m"]) <= 10:
+        raise ValueError("mission: wp_radius_m 0.1 .. 10")
     if not 50 <= int(config["repeat_ms"]) < drive_ms:
         raise ValueError("repeat_ms must be at least 50 and shorter than drive_ms")
     return config
@@ -112,6 +128,10 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
         self.tabs.setFocusPolicy(QtCore.Qt.NoFocus)
         self.tabs.addTab(robot_page, "Robot")
         self.tabs.addTab(self.gps_panel, "GPS map + log")
+        self.mission_panel = mission_widgets.MissionPanel(self.track, config, lambda: self.link, self.send, self.say,
+                                                          lambda: self.heartbeat_box.isChecked(),
+                                                          log_mission=self.logger.save_mission)
+        self.tabs.addTab(self.mission_panel, "Mission")
         root.addWidget(self.tabs, 1)
         self.log.setFocusPolicy(QtCore.Qt.NoFocus)
         self.log.setMaximumHeight(160)
@@ -322,10 +342,11 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
             return
         self.shown_texts = 0
         self.link.pvt_listeners.append(self.on_pvt)
+        self.link.sent_listeners.append(self.logger.sent)       # sent frames into the .tlog while logging
         self.connect_button.setText("Disconnect")
-        self.say(f"connected to {self.port.currentText()}, waiting for the robot's heartbeat")
         if self.log_on_connect and not self.logger.active:
             self.gps_panel.toggle_log()
+        self.say(f"connected to {self.port.currentText()} at {self.baud.currentText()}, waiting for the robot's heartbeat")
         self.setFocus()
 
     def set_heartbeat(self, on: bool) -> None:
@@ -359,6 +380,7 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
         stamp = time.strftime("%H:%M:%S")
         line = html.escape(f"{stamp}  {text}")
         self.log.appendHtml(f'<span style="color:{color}">{line}</span>' if color else line)
+        self.logger.event({RED: "ERROR ", ORANGE: "WARN  "}.get(color, "") + text)   # events.txt while logging
 
     def send(self, pairs: list[tuple[int, int]], duration_ms: int, quiet: bool = False) -> bool:
         """Send one channel command; False (and a message) if not connected or not valid."""
@@ -384,7 +406,8 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
         return True
 
     def stop_all(self) -> None:
-        """STOP: forget held keys, and every channel goes back to the pilot."""
+        """STOP: forget held keys, end a mission start sequence, and every channel goes back to the pilot."""
+        self.mission_panel._stop_run()
         self.held.clear()
         self.repeat_timer.stop()
         self.drive_channels.clear()
@@ -401,6 +424,7 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
 
     def disarm(self) -> None:
         """Release everything and send the standard MAVLink disarm."""
+        self.mission_panel._stop_run()
         self.held.clear()
         self.repeat_timer.stop()
         self.commanded.clear()
@@ -562,6 +586,8 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
         self.show_gps(s.get("gps"))
         if self.tabs.currentWidget() is self.gps_panel or self.logger.active:
             self.gps_panel.refresh(s.get("gps"))
+        if self.tabs.currentWidget() is self.mission_panel or self.mission_panel.run_phase:
+            self.mission_panel.refresh(s)
         if s.get("speed") is not None:
             self.values["speed"].setText(f"{s['speed']:.2f} m/s, {s['heading']} deg")
         radio = [f"RC RSSI {s['rssi']} %" if s.get("rssi") is not None else None,
@@ -629,7 +655,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     ap.add_argument("--sysid", type=int, default=1,
                     help="MAVLink system id of the robot (default 1); other vehicles on the radio are ignored")
-    ap.add_argument("--log", action="store_true", help="start the GPS log (logs/, CSV + GPX + tlog) when connected")
+    ap.add_argument("--no-log", action="store_true",
+                    help="do not log automatically (default: every connection logs to logs/session_<time>/: "
+                         "mavlink.tlog with everything received and sent, gps.csv, gps.gpx, events.txt, missions sent)")
+    ap.add_argument("--log", action="store_true", help=argparse.SUPPRESS)   # old flag: logging is the default now
     a = ap.parse_args(argv)
     if QtWidgets is None:
         print("PySide6 is missing: pip install PySide6 pymavlink pyserial", file=sys.stderr)
@@ -640,7 +669,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{a.config}: {exc}", file=sys.stderr)
         return 1
     app = QtWidgets.QApplication(sys.argv[:1])
-    window = MainWindow(config, a.config, a.device, a.sysid, log_on_connect=a.log)
+    window = MainWindow(config, a.config, a.device, a.sysid, log_on_connect=not a.no_log)
     window.show()
     return app.exec()
 

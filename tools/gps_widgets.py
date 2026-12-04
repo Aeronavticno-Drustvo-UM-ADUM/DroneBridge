@@ -395,13 +395,15 @@ class GpsPanel(QtWidgets.QWidget):
     def toggle_log(self) -> None:
         """Start or stop logging."""
         if self.logger.active:
+            directory = self.logger.directory
             paths = self.stop_log()
-            self.log_label.setText("saved: " + "  ".join(p.name for p in paths.values()) + f"  in {LOG_DIR}")
+            self.log_label.setText("saved: " + "  ".join(p.name for p in paths.values()) + f"  in {directory}")
             return
         connection = self.connection_getter() if self.tlog_box.isChecked() else None
-        paths = self.logger.start(LOG_DIR, connection)
+        paths = self.logger.start(LOG_DIR, connection, session=True)
         self.log_button.setText("Stop log")
-        self.say("logging GPS to " + ", ".join(str(p) for p in paths.values()))
+        self.log_label.setText(f"logging to {self.logger.directory}")
+        self.say(f"logging to {self.logger.directory}: " + ", ".join(p.name for p in paths.values()))
 
     def stop_log(self) -> dict:
         """Stop logging if it runs; returns the files written."""

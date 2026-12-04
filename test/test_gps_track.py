@@ -117,6 +117,32 @@ class LoggerTest(unittest.TestCase):
             self.assertEqual(logger.stop(), {})              # stopping twice is harmless
             logger.add(2.0, 1764288001.0, pvt())             # after stop: ignored
 
+    def test_session(self):
+        """Session folder: received and sent frames in one tlog, events, mission copies; nothing after stop."""
+        with tempfile.TemporaryDirectory() as directory:
+            logger = gps_track.GpsLogger()
+            connection = FakeConnection()
+            paths = logger.start(Path(directory), connection, session=True)
+            folder = logger.directory
+            self.assertTrue(folder.name.startswith("session_"))
+            self.assertEqual({p.name for p in paths.values()}, {"gps.csv", "gps.gpx", "mavlink.tlog", "events.txt"})
+            connection.logfile.write(b"\x00" * 8 + b"\xfdrx")           # as pymavlink writes a received frame
+            logger.sent(b"\xfdtx")
+            logger.event("connected")
+            copy = logger.save_mission([(46.1, 14.5), (46.2, 14.6)])
+            self.assertEqual(copy.parent, folder)
+            logger.stop()
+            logger.sent(b"\xfdlate")
+            logger.event("late")
+            self.assertIsNone(logger.save_mission([(46.1, 14.5)]))
+            tlog = (folder / "mavlink.tlog").read_bytes()
+            self.assertEqual(tlog[:11], b"\x00" * 8 + b"\xfdrx")
+            self.assertEqual(tlog[19:], b"\xfdtx")                      # 8-byte timestamp, then the sent frame
+            self.assertEqual(len(tlog), 22)
+            events = (folder / "events.txt").read_text().splitlines()
+            self.assertEqual(len(events), 1)
+            self.assertTrue(events[0].endswith("  connected"))
+
 
 @unittest.skipIf(QtWidgets is None, "PySide6 not installed")
 class GpsTabTest(unittest.TestCase):
@@ -134,7 +160,7 @@ class GpsTabTest(unittest.TestCase):
         window = self.gui.MainWindow(self.gui.load_config(CONFIG), CONFIG, None)
         try:
             panel = window.gps_panel
-            self.assertEqual(window.tabs.count(), 2)
+            self.assertEqual(window.tabs.count(), 3)          # Robot, GPS map + log, Mission
             panel.refresh(None)
             panel.map.grab()
             quality = robot_link.GpsQuality()
@@ -168,8 +194,10 @@ class GpsTabTest(unittest.TestCase):
                 window.on_pvt(1.0, 1764288000.0, pvt())
                 panel.toggle_log()
                 self.assertFalse(window.logger.active)
-                names = sorted(p.suffix for p in Path(directory).iterdir())
-                self.assertEqual(names, [".csv", ".gpx"])
+                sessions = list(Path(directory).iterdir())
+                self.assertEqual(len(sessions), 1)
+                self.assertTrue(sessions[0].name.startswith("session_"))
+                self.assertEqual(sorted(p.name for p in sessions[0].iterdir()), ["events.txt", "gps.csv", "gps.gpx"])
             finally:
                 window.close()
                 self.widgets.LOG_DIR = old

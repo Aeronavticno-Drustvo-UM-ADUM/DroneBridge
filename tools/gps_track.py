@@ -12,7 +12,9 @@ from __future__ import annotations
 import collections
 import csv
 import datetime as dt
+import json
 import math
+import struct
 import threading
 import time
 from pathlib import Path
@@ -146,7 +148,7 @@ class _TlogFile:
         self.bytes = 0
 
     def write(self, data: bytes) -> None:
-        """Called by pymavlink for every received message."""
+        """Called by pymavlink for every received message (8-byte timestamp + frame), and for sent ones."""
         with self.lock:
             if self.file is not None:
                 self.file.write(data)
@@ -179,12 +181,15 @@ def gps_time_text(pvt: dict) -> str:
 
 
 class GpsLogger:
-    """CSV of every solution, GPX of the track and optional .tlog of all MAVLink. Thread safe."""
+    """CSV of every solution, GPX of the track, optional .tlog of all MAVLink (received and, through sent(), sent),
+    and in a session also a text file of events and a copy of every mission sent. Thread safe."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.csv_file = None
         self.writer = None
+        self.events_file = None
+        self.directory: Path | None = None
         self.paths: dict[str, Path] = {}
         self.gpx_points: list = []
         self.rows = 0
@@ -197,30 +202,68 @@ class GpsLogger:
         """True while logging."""
         return self.csv_file is not None
 
-    def start(self, directory: Path, connection=None, name: str | None = None) -> dict[str, Path]:
+    def start(self, directory: Path, connection=None, name: str | None = None, session: bool = False) -> dict[str, Path]:
         """
-        Start a new log in directory.
+        Start a new log.
 
+        :param directory: where the files go; with session=True a new folder session_YYYYMMDD_HHMMSS inside it
         :param connection: pymavlink connection to record as .tlog too, or None
-        :param name: base file name, default gps_YYYYMMDD_HHMMSS
-        :return: paths of the files that will be written (csv, gpx, tlog)
+        :param name: base file name without session, default gps_YYYYMMDD_HHMMSS
+        :param session: one folder with gps.csv, gps.gpx, mavlink.tlog, events.txt (and mission copies)
+        :return: paths of the files that will be written (csv, gpx, tlog, events)
         """
         self.stop()
+        if session:
+            directory = directory / (name or time.strftime("session_%Y%m%d_%H%M%S"))
+            names = {"csv": "gps.csv", "gpx": "gps.gpx", "tlog": "mavlink.tlog", "events": "events.txt"}
+        else:
+            base = name or time.strftime("gps_%Y%m%d_%H%M%S")
+            names = {"csv": f"{base}.csv", "gpx": f"{base}.gpx", "tlog": f"{base}.tlog"}
         directory.mkdir(parents=True, exist_ok=True)
-        base = name or time.strftime("gps_%Y%m%d_%H%M%S")
         with self.lock:
-            self.paths = {"csv": directory / f"{base}.csv", "gpx": directory / f"{base}.gpx"}
+            self.directory = directory
+            self.paths = {"csv": directory / names["csv"], "gpx": directory / names["gpx"]}
             self.csv_file = open(self.paths["csv"], "w", newline="", encoding="utf-8")
             self.writer = csv.DictWriter(self.csv_file, fieldnames=CSV_FIELDS)
             self.writer.writeheader()
             self.gpx_points = []
             self.rows = 0
+            if session:
+                self.paths["events"] = directory / names["events"]
+                self.events_file = open(self.paths["events"], "a", encoding="utf-8")
             if connection is not None:
-                self.paths["tlog"] = directory / f"{base}.tlog"
+                self.paths["tlog"] = directory / names["tlog"]
                 self.tlog = _TlogFile(self.paths["tlog"])
                 self.connection = connection
                 connection.logfile = self.tlog
             return dict(self.paths)
+
+    def sent(self, frame: bytes) -> None:
+        """Record one sent MAVLink frame in the .tlog (robot_link sent listener), like pymavlink records received ones."""
+        tlog = self.tlog
+        if tlog is not None:
+            tlog.write(struct.pack(">Q", int(time.time() * 1e6)) + frame)
+
+    def event(self, text: str) -> None:
+        """One line in events.txt (session logs only), with the PC time."""
+        with self.lock:
+            if self.events_file is None:
+                return
+            stamp = dt.datetime.now().astimezone().isoformat(timespec="milliseconds")
+            self.events_file.write(f"{stamp}  {text}\n")
+            self.events_file.flush()
+
+    def save_mission(self, points_latlon: list[tuple[float, float]]) -> Path | None:
+        """Copy of a mission sent to the robot (JSON, see mission.py) in the log folder; None when not logging."""
+        with self.lock:
+            directory = self.directory if self.csv_file is not None else None
+        if directory is None:
+            return None
+        path = directory / time.strftime("mission_%H%M%S.json")
+        data = {"format": "dronebridge-robot-mission", "version": 1, "note": "sent to the robot",
+                "points": [[round(lat, 7), round(lon, 7)] for lat, lon in points_latlon]}
+        path.write_text(json.dumps(data, indent=1))
+        return path
 
     def add(self, now: float, wall: float, pvt: dict) -> None:
         """Log one decoded solution (a robot_link pvt listener)."""
@@ -258,6 +301,9 @@ class GpsLogger:
             if self.tlog is not None:
                 self.tlog.close()
                 self.tlog = None
+            if self.events_file is not None:
+                self.events_file.close()
+                self.events_file = None
             self.csv_file.close()
             self.csv_file = None
             self.writer = None
