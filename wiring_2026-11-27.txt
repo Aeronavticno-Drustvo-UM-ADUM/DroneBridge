@@ -1,0 +1,89 @@
+HOW IT IS CONNECTED NOW (2026-11-27, evening)
+=============================================
+Measured or tested today unless marked (unverified).
+
+
+1. WIRES
+--------
+
+  ArduSimple simpleRTK2B (u-blox ZED-F9P, rover)    antenna indoors: no satellites, no fix
+     F9P UART1 TX  ->  S3 GPIO4  (S3 RX)            115200
+     F9P UART1 RX  <-  S3 GPIO5  (S3 TX)            115200
+     F9P UART2 TX  ->  FC UART4 RX (PD0)            115200, one way (FC cannot configure the F9P)
+
+  Robot flight controller COWBOYH743 (INAV)
+     UART8 TX (PE1) -> S3 GPIO10 (S3 RX)            230400, MAVLink   (found by test: S3 RX = GPIO10)
+     UART8 RX (PE0) <- S3 GPIO11 (S3 TX)            (unverified: nothing is sent to the FC)
+     UART5          -> SCS servo bus
+     UART4 RX       <- F9P UART2 TX                 (see above)
+
+  ESP32-C3 "new base"                               no base GNSS connected, no TTL connected
+
+  Not connected today: both TTL adapters, Beetle C3, C6 AIR, ESP32 ground unit, plane FC.
+
+
+2. USB PORTS ON THIS MAC
+------------------------
+
+  /dev/cu.usbmodem346C397134341   robot FC (COWBOYH743, INAV)
+  /dev/cu.usbmodem1134101         ESP32-S3 rover board   MAC e4:b3:23:f7:d7:5c
+  /dev/cu.usbmodem113101          ESP32-C3 base board    MAC 1c:db:d4:ea:d0:c4
+  Opening an ESP's USB port resets it (USB_UART_CHIP_RESET).
+
+
+3. WHAT EACH BOARD RUNS AND HOW IT IS SET
+-----------------------------------------
+
+  Robot FC, INAV ecf5c298 (inav branch master_adum10_robocop+rtk, SCS + robot control build)
+     receiver_type = SERIAL, serialrx_provider = CRSF on UART1 (target default port)
+     serial 3 2 115200 115200 0 115200          UART4 = GPS (u-blox)
+     serial 7 256 115200 115200 230400 115200   UART8 = MAVLink 230400
+     serial 4 4194304 ...                       UART5 = SCS servos
+     feature GPS, gps_provider = UBLOX, gps_auto_config = OFF, gps_auto_baud = OFF
+     mavlink_adum_gps_pvt = ON (sends its GPS as ADUM_GPS_PVT 13000), mavlink_sysid = 1
+     Backup of the setup before today's changes: inav/inav_cfg/INAV_10.0.0_Robocop-COWBOYH743_2026-11-27_diff.txt
+
+  F9P
+     UART2: UBX NAV-PVT + NMEA off, set by the S3 at its boot, RAM ONLY.
+     A power cycle of the F9P without that S3 firmware brings NMEA back -> INAV loses its GPS.
+     The F9P's flash was not written.
+
+  ESP32-S3: MODIFIED gpespy-rover (fixme), as flashed today.
+     The fixme source is reverted: these changes are in fixme "git stash" stash@{0}, not in the files.
+     - polls the F9P on UART1 (GPIO4/5), sets F9P UART2 as above (RAM, every boot)
+     - listens to INAV MAVLink on GPIO10 at 230400 (read only), logs INAV's ADUM_GPS_PVT
+     - writes RTCM received from the base (ESP-NOW channel 1, gpespy protocol) to the F9P
+     - fake RTCM input on its USB console
+     - sends GnssPacket and the extra FcPacket over ESP-NOW. KNOWN PROBLEM: with FcPacket on,
+       the base hears the rover at about 0.1-0.2 packets/s instead of 20/s. Cause not found.
+
+  ESP32-C3: MODIFIED gpespy-base (fixme), C3 build, as flashed today (also only in stash@{0}).
+     - ESP-NOW channel 1, gpespy protocol; sends RTCM fragments + 20 Hz status
+     - fake RTCM input on its USB port (no base GNSS attached)
+     - USB log: text status + JSON telemetry 4 Hz incl. an "fc" block (INAV data)
+     Its previous Arduino firmware (Mar 28 2025) was not backed up.
+
+  DroneBridge: nothing flashed today. Source back at commit 6b807de (+ 15 Nov uncommitted files).
+     Built but NOT flashed (git-ignored build/): air-s3-uart-rtk and base-c3-usb-rtcm with a new link
+     secret in build/private/ (owner-only, never on any board).
+
+
+4. TESTED TODAY
+---------------
+
+  F9P UART2 -> INAV UART4      UBX NAV-PVT 10 Hz, 0 errors (after fixing a detached wire)
+  INAV UART8 -> S3 GPIO10      MAVLink ~1.4 kB/s, ADUM_GPS_PVT 10 Hz, heartbeat 1 Hz, 0 bad CRC
+  S3 -> F9P UART1 (RTCM)       fake RTCM 120/120 written, F9P MON-COMMS counted them as parsed
+  C3 base -> S3 (ESP-NOW ch1)  fake RTCM 114/114 messages, 0 lost, RSSI -35..-44 dBm (before FcPacket)
+  S3 -> C3 (ESP-NOW)           20 GnssPacket/s without FcPacket; ~0.2/s with FcPacket (unsolved)
+
+
+5. WANTED (YOUR TARGET, NOT DONE)
+---------------------------------
+
+  C3  = DroneBridge GND base: base GNSS RTCM in -> radio
+  S3  = DroneBridge AIR:
+          main UART  GPIO10 (RX) / GPIO11 (TX), 230400, MAVLink <-> INAV UART8
+          RTCM UART  TX GPIO5 -> F9P UART1 RX, 115200
+  Open point: something has to keep F9P UART2 on UBX NAV-PVT (save it once to the F9P's flash
+  over its USB or a TTL, or let the AIR send it), otherwise INAV loses GPS after an F9P power cycle.

@@ -1,0 +1,225 @@
+DRONEBRIDGE ESP32 - FOR DUMMIES (macOS)
+=======================================
+
+Goal:
+  - Beetle ESP32-C3 = GROUND STATION. Plugs into the PC by USB.
+    It sends MAVLink + RTK corrections to the drones and receives
+    telemetry from all drones.
+  - Drone ESP32 (e.g. a C6) = AIR UNIT. Connects to the flight
+    controller by UART.
+  - The two talk over ESP-NOW Long Range (encrypted).
+
+  PC (Mission Planner / QGC + RTK base)
+        |  USB
+  [Beetle C3  GND]  ))) ESP-NOW LR )))  [ESP32 AIR] --UART--> flight controller
+
+IMPORTANT: Copy only the command lines below, NOT the lines starting
+with "#". zsh does not ignore "#" comments typed into the terminal.
+
+
+-------------------------------------------------------------------
+STEP 0 - ONE-TIME INSTALL (only ever once per Mac)
+-------------------------------------------------------------------
+
+brew install ninja dfu-util ccache python@3.12
+
+mkdir -p ~/esp/v5.4.4
+cd ~/esp/v5.4.4
+git clone -b v5.4.4 --recursive --depth 1 --shallow-submodules https://github.com/espressif/esp-idf.git
+
+cd ~/esp/v5.4.4/esp-idf
+PATH="$(brew --prefix python@3.12)/libexec/bin:$PATH" ./install.sh esp32c3,esp32c6
+
+Add the "get_idf" shortcut (also only once):
+
+echo "alias get_idf='export PATH=\"/opt/homebrew/opt/python@3.12/libexec/bin:\$PATH\"; . ~/esp/v5.4.4/esp-idf/export.sh'" >> ~/.zshrc
+source ~/.zshrc
+
+Why v5.4.4? This project only supports ESP-IDF 5.4.4. Newer versions can break it.
+
+
+-------------------------------------------------------------------
+STEP 1 - EVERY NEW TERMINAL WINDOW
+-------------------------------------------------------------------
+
+get_idf
+cd /Users/viktorrackov/Documents/ADUM/2027/DroneBridge
+
+If "idf.py: command not found" -> you forgot get_idf.
+If it complains about "py3.14_env" -> you ran export.sh without the
+Python 3.12 PATH. Just use get_idf.
+If you are inside a (venv) -> type "deactivate" first.
+
+
+-------------------------------------------------------------------
+STEP 2 - FLASH THE BEETLE C3 (GROUND STATION, USB)
+-------------------------------------------------------------------
+
+1. Plug in the Beetle. Find its port:
+
+   ls /dev/cu.usbmodem*
+
+2. Configure the project for "C3 + data over USB":
+
+   idf.py -D SDKCONFIG_DEFAULTS="config_defaults/sdkconfig.defaults.USBSerial" set-target esp32c3
+
+3. Check it worked. This must print CONFIG_DB_SERIAL_OPTION_JTAG=y
+
+   grep CONFIG_DB_SERIAL_OPTION_JTAG sdkconfig
+
+4. Erase, build and flash (replace the port with yours):
+
+   idf.py -p /dev/cu.usbmodem1134101 erase-flash build flash
+
+   Success = it ends with "Hash of data verified." and "Done".
+
+If "Failed to connect" or "No serial data received":
+   - Hold BOOT, tap RST, release BOOT (= download mode).
+   - Run "ls /dev/cu.usbmodem*" again (port name can change).
+   - Run the flash command again straight away.
+   - No USB hub, try another cable.
+   - Press RST after flashing if it does not start by itself.
+
+NOTE: After this flash the USB port carries MAVLink data, not logs.
+"idf.py monitor" will only show garbage. That is normal.
+
+
+-------------------------------------------------------------------
+STEP 3 - FLASH THE DRONE ESP32 (AIR UNIT, UART)
+-------------------------------------------------------------------
+
+Generic C6 dev board:
+
+   idf.py set-target esp32c6
+
+Official DroneBridge C6 board (pins already set):
+
+   idf.py -D SDKCONFIG_DEFAULTS="config_defaults/sdkconfig.defaults.official.esp32c6" set-target esp32c6
+
+Then:
+
+   ls /dev/cu.*
+   idf.py -p /dev/cu.XXXX erase-flash build flash
+
+(For a C3 air unit use esp32c3 instead of esp32c6.)
+
+NOTE: set-target wipes the previous build. Switching between the C3
+and the C6 = full rebuild each time (a few minutes). That is normal.
+To flash the Beetle again later, repeat STEP 2.
+
+
+-------------------------------------------------------------------
+STEP 4 - SET UP THE AIR UNIT (web page)
+-------------------------------------------------------------------
+
+1. Power the air unit. Join the Wi-Fi network:
+     Name:     DroneBridge for ESP32
+     Password: dronebridge
+2. Open http://192.168.2.1 in the browser (phone: turn off mobile data).
+3. Set:
+     - UART TX pin / RX pin (generic boards start at 0 = NOT working!)
+         C6 good choice: TX=21  RX=2
+         C3 good choice: TX=5   RX=4
+     - Baud rate = same as the flight controller port (e.g. 57600 or 115200)
+     - Protocol = MAVLink
+   Press Save.
+4. Wiring: ESP TX -> FC RX, ESP RX -> FC TX, GND -> GND. 3.3 V logic only!
+5. Flight controller (ArduPilot):
+     SERIALx_PROTOCOL = 2 (MAVLink2)
+     SERIALx_BAUD     = same baud as above
+     SYSID_THISMAV    = different number for every drone (1, 2, 3, ...)
+
+The Beetle (ground) needs no pin setup. Optionally set protocol =
+MAVLink on its web page the same way.
+
+
+-------------------------------------------------------------------
+STEP 5 - PAIR GROUND + AIR (BOOT button clicks)
+-------------------------------------------------------------------
+
+1. Beetle (ground):      DOUBLE-click BOOT -> waits for drones
+2. Each drone ESP32:     TRIPLE-click BOOT -> pairs, LED confirms
+3. Beetle (ground):      SINGLE press BOOT -> pairing finished
+
+Both now run in ESP-NOW Long Range mode automatically.
+The Wi-Fi network / web page is OFF in this mode (normal!).
+
+
+-------------------------------------------------------------------
+STEP 6 - USE IT (GCS + RTK)
+-------------------------------------------------------------------
+
+Mission Planner:
+  - Connect to the Beetle port (/dev/cu.usbmodem...). Baud does not matter.
+  - RTK: Setup -> Optional Hardware -> RTK/GPS Inject -> choose your
+    RTK base and connect. Corrections go to ALL paired drones.
+
+QGroundControl:
+  - Add a serial link on the Beetle port.
+  - RTK: Application Settings -> RTK.
+
+You see all drones (each with its own SYSID_THISMAV).
+
+
+-------------------------------------------------------------------
+CHANGE WI-FI NAME / PASSWORD / IP (each board separately)
+-------------------------------------------------------------------
+
+On the web page (http://192.168.2.1) of that board:
+  - SSID (Wi-Fi name)  -> give every board its own name, e.g. "DB-GND", "DB-AIR-1"
+  - Wi-Fi password     -> 8+ characters
+  - Access point IP    -> e.g. 192.168.3.1 (then open that address next time)
+Press Save.
+Same IP on every board is fine: you only join one board's Wi-Fi at a time.
+Single press BOOT resets name + password to defaults (IP stays).
+Forgot the IP? Long press BOOT = factory reset -> 192.168.2.1 again.
+
+
+-------------------------------------------------------------------
+LATER: BEETLE DATA OVER UART INSTEAD OF USB
+-------------------------------------------------------------------
+
+USB or UART is chosen when BUILDING, not on the web page. Rebuild:
+
+   idf.py set-target esp32c3
+   idf.py -p /dev/cu.usbmodemXXXX build flash
+
+(No SDKCONFIG_DEFAULTS = normal UART build. Flashing still goes over USB.)
+Then on the web page set TX/RX pins + baud and Save.
+  Beetle C3 good pins: TX=5  RX=4   (or TX=7 RX=6)
+  Avoid: 2, 8, 9 (boot pins, 9 = BOOT button), 10 (LED),
+         18/19 (USB), 20/21 (log output)
+Wiring: Beetle TX -> other device RX, RX -> TX, GND -> GND. 3.3 V only.
+To go back to USB: repeat STEP 2.
+
+
+-------------------------------------------------------------------
+BOOT BUTTON CHEAT SHEET (Beetle and other boards)
+-------------------------------------------------------------------
+
+  Single press   -> back to Wi-Fi mode (web page at 192.168.2.1 again)
+  Double click   -> ground: start pairing
+  Triple click   -> air: pair with ground
+  4 clicks       -> ground: NEW secret, all drones must pair again
+  Long press     -> FACTORY RESET (all settings gone)
+
+
+
+
+
+export PATH="/opt/homebrew/opt/python@3.12/libexec/bin:$PATH"
+. ~/esp/v5.4.4/esp-idf/export.sh
+cd ~/Documents/ADUM/2027/DroneBridge
+rm -rf build
+idf.py set-target esp32c6
+idf.py -p /dev/cu.usbmodem11201 build flash
+
+
+
+
+export PATH="/opt/homebrew/opt/python@3.12/libexec/bin:$PATH"
+. ~/esp/v5.4.4/esp-idf/export.sh
+cd ~/Documents/ADUM/2027/DroneBridge
+rm -rf build
+idf.py set-target esp32c3
+idf.py -p /dev/cu.usbmodem1134101 build flash
