@@ -51,3 +51,8 @@ This requires a host C compiler with AddressSanitizer and UBSan support.
 `f9_rover_emulator.py` receives raw RTCM from the AIR output and generates native
 UBX GPS packets for INAV's normal UBLOX driver. It supports serial adapters and
 board-free TCP operation. See [the setup and test guide](F9_ROVER_EMULATOR.md).
+
+# RTCM link range test (hardware, two laptops)
+
+Moved to [field_tests/rtcm_dropout](../field_tests/rtcm_dropout/README.md): the `rtcm_range.py` tool, its two test
+profiles and the field results. It loads `rtk_emulator.py` from this folder.

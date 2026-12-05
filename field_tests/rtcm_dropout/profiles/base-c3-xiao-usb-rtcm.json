@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "name": "base-c3-xiao-usb-rtcm",
+  "target": "esp32c3",
+  "role": "base",
+  "link_group": "field-link-1",
+  "build": {
+    "board": "generic",
+    "data": "usb",
+    "console": "uart",
+    "rtcm_uart": false,
+    "phy": "lr250k"
+  },
+  "runtime": {
+    "wifi_hostname": "db-base-usb",
+    "esp32_mode": 5,
+    "wifi_chan": 6,
+    "wifi_en_gn": 0,
+    "espnow_v2": 1,
+    "espnow_air2air": 0,
+    "baud": 115200,
+    "gpio_tx": 5,
+    "gpio_rx": 4,
+    "gpio_rts": 0,
+    "gpio_cts": 0,
+    "proto": 6,
+    "trans_pack_size": 576,
+    "serial_timeout": 20,
+    "rtcm_en": 0,
+    "mgmt_mode": 0,
+    "mgmt_baud": 115200,
+    "espnow_phy": 1,
+    "monitor_rx_all": 0
+  },
+  "secrets": {
+    "espnow_secret": {
+      "env": "DB_FIELD_LINK_SECRET"
+    },
+    "wifi_pass": {
+      "env": "DB_DEVICE_ADMIN_PASSWORD"
+    }
+  },
+  "identity": {
+    "rover_sysid": 11,
+    "plane_sysid": 21
+  },
+  "notes": "Seeed XIAO ESP32-C3 as an RTK base for link tests: raw RTCM3 in on its USB (protocol 6), sent by radio like the field base. The computer plays the base F9P (field_tests/rtcm_dropout/rtcm_range.py tx or test/base_emulator.py). Nothing is written back to USB in protocol 6. UART0 console on GPIO21/20 (log only), management OFF: provision with --factory-provision-nvs. Pairs with air-c3-xiao-usb-test and the robot AIR (field-link-1)."
+}

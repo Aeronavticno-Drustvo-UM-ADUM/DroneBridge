@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RTCM walk test 5 Dec</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: a field test report for the robot team
+   IDEA a strip-chart recorder: one long paper trace you scroll through, second by second
+   PICTURE stacked per-second columns (received ink, lost pink) above the rolling 5 s loss, one shared time axis
+   COLOUR ice ground, deep ink, hot pink only for lost corrections
+   TYPE Space Grotesk 500/700 + Inter
+   LAYOUT finding + figures across the top, the scrolling trace full width, then minutes table beside the GPS verdict */
+:root{color-scheme:light dark;--bg:light-dark(#dff1f7,#06222e);--panel:light-dark(#f4fbfd,#0b2f3d);--ink:light-dark(#06222e,#e3f3f8);--mute:light-dark(#3d5c68,#93b4c0);--rx:light-dark(#1f5f78,#5fb3cf);--lost:light-dark(#e0186a,#ff4f93);--grid:light-dark(#b9d6e0,#1c4352);--ok:light-dark(#0b7a3b,#3fcf7c)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip;margin:0}
+.band{padding-block:clamp(24px,3.5vw,48px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+h1,h2{font-family:"Space Grotesk",system-ui,sans-serif;letter-spacing:-.02em;line-height:1.08;margin:0}
+h1{font-size:clamp(30px,4.2vw,46px);font-weight:700;max-width:22ch}
+h2{font-size:24px;font-weight:700;margin-bottom:12px}
+.lede{color:var(--mute);margin:12px 0 0;max-width:68ch}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(10em,1fr));gap:14px;margin-top:24px}
+.fig1{background:var(--panel);border:1px solid var(--grid);border-radius:10px;padding:12px 14px}
+.fig1 b{display:block;font:700 clamp(26px,3vw,34px)/1.1 "Space Grotesk",sans-serif;white-space:nowrap}
+.fig1 span{color:var(--mute);font-size:14px}
+.chart{background:var(--panel);border:1px solid var(--grid);border-radius:10px;padding:14px 14px 8px;margin-top:22px}
+.bar{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;justify-content:space-between;margin-bottom:8px}
+.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:14px;color:var(--mute)}
+.legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.zoom{display:flex;gap:6px;align-items:center;font-size:14px;color:var(--mute)}
+.zoom button{font:600 14px Inter,sans-serif;min-width:44px;height:36px;border-radius:8px;border:1px solid var(--grid);background:var(--bg);color:var(--ink);cursor:pointer}
+.zoom button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.plot{display:flex;position:relative}
+.yax{flex:0 0 46px}
+.scroller{flex:1;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-color:var(--rx) transparent}
+svg text{font:13px Inter,sans-serif;fill:var(--mute)}
+#tip{position:absolute;pointer-events:none;background:var(--ink);color:var(--bg);font-size:13px;line-height:1.4;padding:6px 9px;border-radius:6px;white-space:nowrap;transform:translate(-50%,-110%);top:0}
+.hint{font-size:13px;color:var(--mute);margin:6px 0 0}
+.two{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:28px;align-items:start}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:15px;font-variant-numeric:tabular-nums}
+th,td{padding:7px 8px;text-align:right;border-bottom:1px solid var(--grid)}
+th:first-child,td:first-child{text-align:left}
+th{font-weight:600;color:var(--mute);font-size:14px}
+.cell{display:inline-block;height:8px;background:var(--lost);border-radius:2px;vertical-align:1px;margin-right:6px}
+.verdict{border-left:4px solid var(--ok);padding:2px 0 2px 14px;margin:0 0 16px;font-size:17px}
+.gps p{margin:0 0 12px;max-width:70ch}
+.gps h3{font:700 17px "Space Grotesk",sans-serif;margin:18px 0 6px}
+.ladder{display:grid;grid-template-columns:max-content 1fr;gap:6px 14px;font-size:15px;margin:8px 0 14px}
+.ladder b{white-space:nowrap}
+.small{font-size:14px;color:var(--mute)}
+@media(max-width:820px){.two{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){table{font-size:13px}th,td{padding:6px 4px}}
+</style>
+
+<section class="band"><div class="wrap">
+  <h1>The link never dropped: worst minute lost 24 % of corrections</h1>
+  <p class="lede">RTCM dropout walk, 5 Dec 2026, 15:24–15:30. The sender XIAO C3 got an emulated base epoch (1005, MSM4 ×4, 1230) 3 times a second. The walking receiver logged every frame by its running number. ESP-NOW LR 250k, channel 6.</p>
+  <div class="figs" id="figs"></div>
+
+  <div class="chart">
+    <div class="bar">
+      <div class="legend"><span><i style="background:var(--rx)"></i>Received frames</span><span><i style="background:var(--lost)"></i>Lost frames</span></div>
+      <div class="zoom" role="group" aria-label="Zoom">Zoom <button data-z="2">1×</button><button data-z="5">2.5×</button><button data-z="10">5×</button><button data-z="fit">Fit</button></div>
+    </div>
+    <div class="plot" id="plot"><svg class="yax" id="yax"></svg><div class="scroller" id="sc"><svg id="main"></svg></div><div id="tip" hidden></div></div>
+    <p class="hint">Scroll sideways or zoom. Hover or tap a second for its numbers. Top: frames per second. Bottom: loss over the last 5 s.</p>
+  </div>
+</div></section>
+
+<section class="band" style="padding-top:0"><div class="wrap two">
+  <div>
+    <h2>Loss climbed with distance, then recovered</h2>
+    <div class="scroll"><table><thead><tr><th>Minute</th><th>Received</th><th>Lost</th><th>Loss</th></tr></thead><tbody id="mins"></tbody></table></div>
+    <p class="small">Every second still delivered at least 4 frames. The longest run of seconds at 50 % loss or more lasted 4 s.</p>
+  </div>
+  <div class="gps">
+    <h2>With a real F9P rover, RTK fix would have held</h2>
+    <p class="verdict">No dropout here is long enough to lose an RTK fix. The rover would have received fewer correction updates, not lost them.</p>
+    <h3>What the rover sees</h3>
+    <p>The rover F9P doesn't need every correction. It solves with the newest one it has, and the <i>correction age</i> just grows until the next one arrives. A lost frame means an epoch with part of the data missing, or none at all. The real base sends 4 epochs a second (3 in this test), and RTK works fine on 1 epoch a second.</p>
+    <p>At the worst point (about 25 % loss) roughly 3 of every 4 epochs still got through. Since every second delivered something, the correction age stayed around a second at most. Its effect on accuracy at that age is millimetres, well inside the F9P's ~1 cm + 1 ppm.</p>
+    <h3>When drops start to matter</h3>
+    <div class="ladder">
+      <b>&lt; ~5 s gap</b><span>No visible effect. Stays RTK fixed.</span>
+      <b>~10–30 s gap</b><span>Error slowly grows. The fix may fall back to float (decimetres) on a moving robot.</span>
+      <b>&gt; 60 s gap</b><span>Default DGNSS timeout (CFG-NAVSPG-CONSTR_DGNSSTO): corrections are dropped, and the rover falls back to standalone GNSS at about 1–2 m.</span>
+    </div>
+    <p>A lost MSM message for one constellation only removes those satellites from that epoch. A lost 1005 (base position) does no harm: the rover needs it once, and it repeats.</p>
+    <p class="small">Caveats: this measures radio delivery, not GNSS. The estimate assumes the base sends each epoch in about 2 radio packets. The time thresholds above are typical F9P behaviour, not measured here. On the robot, antenna height and body shadowing will change the range.</p>
+  </div>
+</div></section>
+
+<script>
+{
+const D=[[0.0,18,0],[1.0,18,0],[2.0,18,0],[3.03,18,0],[4.08,19,0],[5.2,18,0],[6.35,23,0],[7.38,18,0],[8.48,19,0],[9.5,21,0],[10.71,20,0],[11.72,19,0],[12.72,18,0],[13.73,17,0],[14.73,20,0],[15.74,17,0],[16.76,20,0],[17.82,19,0],[19.01,20,0],[20.04,18,0],[21.04,18,0],[22.08,19,0],[23.13,18,0],[24.16,23,0],[25.19,13,0],[26.38,23,0],[27.4,18,0],[28.48,19,0],[29.68,23,0],[30.7,18,0],[31.7,18,0],[32.72,19,0],[33.77,18,0],[34.79,20,0],[35.79,18,0],[36.81,21,0],[37.83,18,0],[39.01,18,0],[40.1,19,0],[41.12,18,0],[42.12,22,0],[43.14,14,0],[44.17,20,0],[45.37,21,0],[46.42,19,0],[47.46,20,0],[48.51,19,0],[49.53,15,0],[50.7,23,0],[51.7,18,0],[52.72,18,0],[53.73,18,0],[54.8,19,0],[55.82,21,0],[56.82,18,0],[58.02,20,0],[59.04,18,0],[60.09,19,0],[61.1,18,0],[62.17,21,0],[63.34,20,0],[64.37,18,0],[65.38,18,0],[66.39,19,0],[67.45,19,0],[68.47,17,0],[69.49,21,0],[70.68,20,0],[71.72,18,0],[72.78,19,0],[73.79,18,0],[74.83,21,0],[75.84,15,0],[77.03,23,0],[78.09,19,0],[79.12,18,0],[80.18,18,0],[81.37,23,0],[82.39,18,0],[83.48,19,0],[84.51,18,0],[85.71,23,0],[86.72,18,0],[87.73,12,6],[88.8,19,0],[89.81,15,3],[90.82,21,0],[92.02,20,0],[93.06,19,0],[94.18,18,0],[95.19,18,0],[96.37,23,0],[97.38,18,0],[98.42,19,0],[99.51,18,0],[100.71,23,0],[101.72,18,0],[102.86,19,0],[104.04,23,0],[105.05,19,0],[106.06,17,0],[107.14,19,0],[108.32,21,0],[109.36,18,2],[110.44,19,0],[111.52,18,0],[112.67,23,0],[113.71,16,2],[114.71,18,0],[115.78,19,0],[116.79,20,0],[117.8,16,0],[118.84,21,0],[120.04,20,0],[121.09,19,0],[122.14,20,0],[123.16,19,0],[124.35,20,0],[125.37,18,0],[126.39,18,0],[127.42,15,4],[128.54,18,0],[129.7,14,9],[130.75,19,0],[131.76,20,0],[132.78,19,0],[133.85,15,0],[135.05,23,0],[136.05,18,0],[137.06,18,0],[138.11,19,0],[139.13,21,0],[140.16,18,0],[141.33,20,0],[142.37,18,0],[143.39,18,0],[144.51,19,0],[145.51,21,0],[146.69,20,0],[147.69,18,0],[148.73,18,0],[149.77,19,0],[150.79,18,0],[151.82,18,0],[152.83,23,0],[153.85,13,0],[155.04,20,3],[156.1,16,3],[157.11,18,0],[158.12,13,5],[159.22,18,0],[160.36,23,0],[161.39,13,6],[162.44,18,0],[163.5,21,0],[164.68,20,0],[165.7,18,0],[166.73,19,0],[167.85,18,0],[169.03,19,4],[170.05,13,5],[171.06,19,0],[172.08,18,0],[173.09,12,6],[174.17,14,7],[175.29,17,0],[176.38,4,8],[177.39,13,15],[178.5,10,4],[179.61,12,9],[180.67,14,10],[181.75,15,3],[182.79,12,0],[183.82,10,18],[185.02,15,5],[186.08,10,9],[187.1,20,0],[188.1,17,1],[189.17,12,4],[190.2,18,0],[191.28,11,6],[192.39,18,6],[193.53,19,0],[194.6,17,0],[195.69,16,8],[196.7,14,4],[197.71,13,5],[198.77,8,4],[199.9,12,12],[200.98,6,6],[202.02,15,15],[203.04,8,10],[204.08,19,0],[205.1,16,2],[206.14,14,4],[207.34,18,5],[208.37,15,3],[209.48,15,9],[210.69,18,0],[211.72,17,2],[212.77,19,1],[213.82,15,0],[214.85,12,7],[216.0,23,0],[217.01,16,2],[218.04,13,5],[219.06,8,11],[220.13,15,6],[221.17,18,0],[222.18,18,0],[223.38,20,0],[224.39,16,2],[225.52,19,0],[226.62,20,0],[227.7,17,4],[228.77,8,11],[229.92,9,8],[231.04,10,14],[232.15,6,12],[233.35,11,13],[234.37,18,0],[235.57,10,8],[236.73,18,6],[237.81,13,8],[238.81,10,6],[239.83,16,5],[241.02,20,0],[242.08,12,6],[243.14,16,5],[244.17,18,0],[245.37,16,5],[246.39,17,2],[247.42,16,2],[248.44,14,4],[249.46,18,0],[250.5,16,7],[251.51,8,5],[252.7,23,0],[253.71,15,3],[254.78,16,3],[255.81,11,10],[256.82,20,0],[257.97,14,2],[259.05,16,4],[260.24,13,5],[261.37,10,14],[262.48,19,0],[263.67,23,0],[264.82,18,0],[265.82,15,9],[267.02,16,2],[268.08,19,0],[269.1,18,0],[270.11,18,0],[271.16,15,6],[272.36,8,0],[273.37,17,13],[274.51,13,6],[275.51,18,0],[276.71,23,0],[277.74,17,2],[278.74,14,6],[279.75,18,0],[280.78,9,0],[281.84,17,8],[282.85,12,6],[283.93,17,0],[285.0,17,6],[286.14,13,7],[287.35,23,0],[288.37,15,3],[289.46,19,0],[290.51,9,9],[291.71,21,2],[292.72,16,4],[293.74,19,0],[294.75,16,0],[295.81,12,6],[296.82,20,3],[297.96,9,6],[299.03,18,3],[300.06,18,0],[301.15,6,0],[302.19,12,16],[303.34,20,6],[304.37,18,0],[305.46,15,4],[306.48,21,0],[307.49,15,5],[308.52,13,0],[309.72,18,5],[310.73,19,0],[311.8,20,0],[312.83,15,6],[313.85,16,0],[315.04,20,0],[316.18,19,2],[317.37,21,0],[318.43,16,3],[319.48,14,4],[320.5,20,0],[321.7,21,0],[322.7,18,0],[323.71,18,0],[324.79,19,0],[325.8,21,0],[326.83,17,1],[327.84,15,0],[329.01,23,0],[330.03,18,0],[331.06,18,0],[332.08,20,0],[333.09,14,3],[334.14,18,0],[335.16,21,0],[336.34,20,0],[337.34,18,0],[338.38,18,0],[339.39,18,0],[340.46,19,0],[341.46,18,0],[342.48,18,0],[343.67,23,0],[344.7,18,0],[345.71,18,0],[346.74,19,0],[347.86,18,0],[349.0,23,0],[350.02,18,0],[351.11,19,0],[352.18,18,0]];
+const T0=55488.958; // 15:24:48.958 local, first log row
+const clock=s=>{const t=Math.floor(T0+s);return [t/3600|0,(t/60|0)%60,t%60].map(v=>String(v).padStart(2,'0')).join(':')};
+const rows=D.map(([t,rx,lo],i)=>({t,rx,lo,i}));
+let A=0,L=0;rows.forEach((r,i)=>{A+=r.rx;L+=r.lo;const w=rows.slice(Math.max(0,i-4),i+1);const a=w.reduce((s,x)=>s+x.rx+x.lo,0),l=w.reduce((s,x)=>s+x.lo,0);r.roll=a?100*l/a:0;r.p=r.rx+r.lo?100*r.lo/(r.rx+r.lo):0});
+const worstS=rows.reduce((m,r)=>r.p>m.p?r:m,rows[0]);
+const figs=[[(100*L/(A+L)).toFixed(1)+' %','frames lost over 6 min'],['0 s','with no frame at all'],[Math.round(worstS.p)+' %','worst single second, '+clock(worstS.t)],[(A+L)+'','frames sent, '+A+' arrived']];
+document.getElementById('figs').innerHTML=figs.map(([b,s])=>`<div class="fig1"><b>${b}</b><span>${s}</span></div>`).join('');
+const mins={};rows.forEach(r=>{const k=clock(r.t).slice(0,5);(mins[k]=mins[k]||[0,0]);mins[k][0]+=r.rx;mins[k][1]+=r.lo});
+document.getElementById('mins').innerHTML=Object.entries(mins).map(([k,[a,l]])=>{const p=100*l/(a+l);return `<tr><td>${k}</td><td>${a}</td><td>${l}</td><td><span class="cell" style="width:${Math.max(1,p*1.6)}px"></span>${p.toFixed(1)} %</td></tr>`}).join('');
+
+const sc=document.getElementById('sc'),svg=document.getElementById('main'),yax=document.getElementById('yax'),tip=document.getElementById('tip');
+const H1=200,G=34,H2=110,TOP=10,BOT=26,H=TOP+H1+G+H2+BOT;
+const fmax=Math.max(...rows.map(r=>r.rx+r.lo)),Y1=Math.ceil(fmax/5)*5,Y2=50;
+let px=5;
+const y1=v=>TOP+H1-v/Y1*H1, y2=v=>TOP+H1+G+H2-Math.min(v,Y2)/Y2*H2;
+function draw(){
+  const W=Math.max(sc.clientWidth,rows.length*px+8), bw=Math.max(1,px-(px>3?1:0));
+  svg.setAttribute('width',W);svg.setAttribute('height',H);yax.setAttribute('height',H);yax.setAttribute('viewBox',`0 0 46 ${H}`);
+  const xs=r=>4+r.i*px;
+  let g='';
+  [0,Y1/2,Y1].forEach(v=>g+=`<line x1="0" x2="${W}" y1="${y1(v)}" y2="${y1(v)}" stroke="var(--grid)"/>`);
+  [0,25,50].forEach(v=>g+=`<line x1="0" x2="${W}" y1="${y2(v)}" y2="${y2(v)}" stroke="var(--grid)" ${v?'stroke-dasharray="3 4"':''}/>`);
+  const step=px>=10?15:px>=5?30:60;
+  rows.forEach(r=>{if(!r.i||Math.floor((T0+r.t)/step)!==Math.floor((T0+rows[r.i-1].t)/step)){const x=xs(r);g+=`<line x1="${x}" x2="${x}" y1="${TOP}" y2="${H-BOT}" stroke="var(--grid)" stroke-dasharray="2 4"/><text x="${x+3}" y="${H-8}">${clock(r.t)}</text>`}});
+  g+=rows.map(r=>{const x=xs(r);return `<rect x="${x}" width="${bw}" y="${y1(r.rx)}" height="${H1-(y1(r.rx)-TOP)}" fill="var(--rx)"/>`+(r.lo?`<rect x="${x}" width="${bw}" y="${y1(r.rx+r.lo)}" height="${Math.max(0,y1(r.rx)-y1(r.rx+r.lo)-1)}" fill="var(--lost)"/>`:'')}).join('');
+  g+=`<path d="${rows.map((r,i)=>(i?'L':'M')+(xs(r)+bw/2)+' '+y2(r.roll)).join('')}" fill="none" stroke="var(--lost)" stroke-width="2" stroke-linejoin="round"/>`;
+  g+=`<rect id="hl" y="${TOP}" height="${H-TOP-BOT}" width="${Math.max(px,2)}" fill="var(--ink)" opacity="0" />`;
+  svg.innerHTML=g;
+  yax.innerHTML=[0,Y1/2,Y1].map(v=>`<text x="40" y="${y1(v)+4}" text-anchor="end">${v}</text>`).join('')+[0,25,50].map(v=>`<text x="40" y="${y2(v)+4}" text-anchor="end">${v}%</text>`).join('')+`<text x="2" y="${TOP+H1+G-12}">fr/s</text><text x="2" y="${TOP+H1+G+H2+20}">5 s</text>`;
+}
+function show(e){
+  const b=svg.getBoundingClientRect(),i=Math.min(rows.length-1,Math.max(0,Math.floor((e.clientX-b.left-4)/px))),r=rows[i];
+  const hl=document.getElementById('hl');hl.setAttribute('x',4+i*px);hl.setAttribute('opacity',.12);
+  tip.hidden=false;tip.textContent=`${clock(r.t)} · ${r.rx} received · ${r.lo} lost (${r.p.toFixed(0)} %) · 5 s: ${r.roll.toFixed(0)} %`;
+  const pb=document.getElementById('plot').getBoundingClientRect();
+  tip.style.left=Math.min(pb.width-120,Math.max(120,e.clientX-pb.left))+'px';tip.style.top=(TOP+20)+'px';
+}
+svg.addEventListener('pointermove',show);svg.addEventListener('pointerdown',show);
+svg.addEventListener('pointerleave',()=>{tip.hidden=true;const hl=document.getElementById('hl');hl&&hl.setAttribute('opacity',0)});
+const btns=[...document.querySelectorAll('.zoom button')];
+function setZoom(z){px=z==='fit'?Math.max(1,(sc.clientWidth-8)/rows.length):+z;btns.forEach(b=>b.setAttribute('aria-pressed',b.dataset.z===String(z)));draw()}
+btns.forEach(b=>b.addEventListener('click',()=>setZoom(b.dataset.z)));
+let zoomNow='5';const ro=new ResizeObserver(()=>{if(btns.find(b=>b.dataset.z==='fit').getAttribute('aria-pressed')==='true')setZoom('fit');else draw()});ro.observe(sc);
+setZoom(zoomNow);
+}
+</script>
+
+</html>
