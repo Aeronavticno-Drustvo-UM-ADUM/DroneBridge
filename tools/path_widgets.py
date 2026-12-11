@@ -8,6 +8,8 @@ The robot side is INAV src/main/mavlink/mavlink_adum_path.h (ADUM fork, adum_pat
   - robot -> here: DEBUG_FLOAT_ARRAY "path_stat" (2 Hz), "path_obs" and "path_dots" (after every plan).
 
 The map is north-up: field points are turned into metres north and east of field corner 1.
+In the robot's local test mode (INAV adum_path local on, no GPS) the field is measured from the arming point instead:
+the map then has the rover's forward direction at arming (+x) up and +y to the left, and the antenna is not shown.
 """
 from __future__ import annotations
 
@@ -373,7 +375,8 @@ class PathPanel(QtWidgets.QWidget):
             ack = self.data.last_ack
         self.map.status = st
         self.map.field = Field(st) if st and st[17] else None
-        antenna = self._antenna()
+        local = bool(st and len(st) > 35 and st[35])
+        antenna = None if local else self._antenna()      # the local field has no GPS
         self.map.antenna = self.map.field.from_gps(*antenna) if antenna and self.map.field else None
         if ack and ack != self.shown_ack:
             self.shown_ack = ack
@@ -393,13 +396,15 @@ class PathPanel(QtWidgets.QWidget):
             return "-" if math.isnan(value) else fmt.format(value)
 
         lines = [
-            f"status age      {age:.1f} s   {'ARMED' if st[34] else 'disarmed'}",
+            f"status age      {age:.1f} s   {'ARMED' if st[34] else 'disarmed'}"
+            + ("   LOCAL TEST MODE (no GPS, field from the arming point)" if local else ""),
             f"plan            #{int(st[0])}  {name(PLAN_STATUS, st[2])}, {int(st[4])} dots "
             f"(have {dots_have}/{dots_total})",
             f"NAV WP trigger  {name(TRIGGER, st[1])}",
             f"drive           {name(DRIVE, st[3])}   speed setting {int(st[33])} cm/s",
             f"obstacles       {int(st[5])}   aircraft {'set' if not math.isnan(st[28]) else 'not set'}",
-            f"field           {num(st[18])} x {num(st[19])} m" if st[17] else "field           corners not set",
+            f"field           {num(st[18])} x {num(st[19])} m" + ("  (x = forward at arming, y = left)" if local else "")
+            if st[17] else "field           corners not set",
             f"rover (EKF)     x {num(st[6])}  y {num(st[7])}  angle {num(st[8], '{:.0f}')}",
             f"antenna (GPS)   " + (f"x {self.map.antenna[0]:.2f}  y {self.map.antenna[1]:.2f}"
                                    if self.map.antenna else "-"),
