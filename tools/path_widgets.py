@@ -3,7 +3,8 @@ watch the rover drive it. Temporary, for testing.
 
 The robot side is INAV src/main/mavlink/mavlink_adum_path.h (ADUM fork, adum_path = ON):
   - here -> robot: COMMAND_INT command 61310, param1 = action (1 corner, 2 obstacle, 3 clear obstacles, 4 aircraft,
-    5 clear aircraft, 6 goal, 7 send all, 8 save, 9 plan now, 10 local test mode on/off). frame 0: x/y = lat/lon degE7, param4 = heading.
+    5 clear aircraft, 6 goal, 7 send all, 8 save, 9 plan now, 10 local test mode on/off, 11 local field: param2/3 =
+    size x/y m, x/y = rover start mm). frame 0: x/y = lat/lon degE7, param4 = heading.
     frame 1: x/y = field mm, param4 = field angle.
   - robot -> here: DEBUG_FLOAT_ARRAY "path_stat" (2 Hz), "path_obs" and "path_dots" (after every plan).
 
@@ -23,7 +24,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 CMD_ADUM_PATH = 61310
 FRAME_GPS, FRAME_FIELD = 0, 1
 ACTION = {"corner": 1, "obstacle": 2, "clear_obstacles": 3, "aircraft": 4, "clear_aircraft": 5, "goal": 6,
-          "send": 7, "save": 8, "plan": 9, "local": 10}
+          "send": 7, "save": 8, "plan": 9, "local": 10, "local_field": 11}
 CM_PER_E7 = 1.113195            # INAV: cm per 1e-7 degree of latitude
 PLAN_STATUS = ["idle", "running", "OK", "bad config", "start blocked", "goal blocked", "no path", "route too long",
                "no smooth path", "path too long"]
@@ -265,6 +266,7 @@ class PathPanel(QtWidgets.QWidget):
         self.listening_link = None
         self.shown_ack = None
         self.was_local = False
+        self.local_field_shown = False      # the local field boxes are filled from the robot once
         layout = QtWidgets.QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.map = PathMap()
@@ -274,10 +276,29 @@ class PathPanel(QtWidgets.QWidget):
         layout.addLayout(side, 2)
 
         local_box = QtWidgets.QGroupBox("Local test mode: no GPS, field from the arming point (disarmed)")
-        row = QtWidgets.QHBoxLayout(local_box)
+        local_layout = QtWidgets.QVBoxLayout(local_box)
+        row = QtWidgets.QHBoxLayout()
         row.addWidget(self._button("Local ON", lambda: self.command("local", FRAME_FIELD, 1)))
         row.addWidget(self._button("Local OFF", lambda: self.command("local", FRAME_FIELD, 0)))
         row.addWidget(self._button("Save", lambda: self.command("save")))
+        local_layout.addLayout(row)
+        # The local field: its size, and where the rover centre stands when armed (facing +x, +y to its left).
+        local_form = QtWidgets.QFormLayout()
+        self.local_size_x, self.local_size_y = self._spin(0.1, 30, 3.0, " m"), self._spin(0.1, 30, 2.0, " m")
+        size_row = QtWidgets.QHBoxLayout()
+        size_row.addWidget(self.local_size_x)
+        size_row.addWidget(self.local_size_y)
+        local_form.addRow("field size x, y", size_row)
+        self.local_start_x, self.local_start_y = self._spin(0, 30, 0.3, " m"), self._spin(0, 30, 0.3, " m")
+        start_row = QtWidgets.QHBoxLayout()
+        start_row.addWidget(self.local_start_x)
+        start_row.addWidget(self.local_start_y)
+        local_form.addRow("rover at arming x, y", start_row)
+        local_layout.addLayout(local_form)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self._button("Set local field", self.set_local_field))
+        row.addWidget(self._button("Show robot's", self.show_local_field))
+        local_layout.addLayout(row)
         side.addWidget(local_box)
 
         self.corner_box = corner_box = QtWidgets.QGroupBox("Field corners (disarmed; walk the antenna to each corner)")
@@ -399,6 +420,28 @@ class PathPanel(QtWidgets.QWidget):
         self.command(kind, FRAME_GPS, length, width, field.heading_of(angle),
                      round(antenna[0] * 1e7), round(antenna[1] * 1e7))
 
+    def set_local_field(self) -> None:
+        """Send the local field size and the rover's place at arming (disarmed; Save keeps it)."""
+        if self.local_start_x.value() >= self.local_size_x.value() or \
+                self.local_start_y.value() >= self.local_size_y.value():
+            self.say("path: the rover must stand inside the field", "#d64545")
+            return
+        self.command("local_field", FRAME_FIELD, self.local_size_x.value(), self.local_size_y.value(), 0,
+                     round(self.local_start_x.value() * 1000), round(self.local_start_y.value() * 1000))
+
+    def show_local_field(self) -> None:
+        """Fill the local field boxes with what the robot has now."""
+        with self.data.lock:
+            st = list(self.data.status) if self.data.status else None
+        if not st or len(st) < 40 or not finite(*st[36:40]) or st[36] <= 0:
+            self.say("path: the robot does not report its local field (older firmware?)", "#d64545")
+            return
+        self.local_size_x.setValue(st[36])
+        self.local_size_y.setValue(st[37])
+        self.local_start_x.setValue(st[38])
+        self.local_start_y.setValue(st[39])
+        self.local_field_shown = True
+
     def plan_from_antenna(self) -> None:
         """Plan now from the antenna (robot disarmed); the path comes back by itself."""
         antenna = self._antenna()
@@ -436,6 +479,8 @@ class PathPanel(QtWidgets.QWidget):
         self.map.status = st
         self.map.field = field_of(st)
         local = bool(st and len(st) > 35 and st[35])
+        if st and not self.local_field_shown and len(st) >= 40 and finite(*st[36:40]) and st[36] > 0:
+            self.show_local_field()     # once, so the boxes start with the robot's values
         antenna = None if local else self._antenna()      # the local field has no GPS
         if local and not self.was_local:
             self.source.setCurrentIndex(1)                # place things at field x / y
@@ -475,6 +520,8 @@ class PathPanel(QtWidgets.QWidget):
             f"obstacles       {whole(st[5])}   aircraft {'set' if finite(*st[28:33]) else 'not set'}",
             f"field           {num(st[18])} x {num(st[19])} m" + ("  (x = forward at arming, y = left)" if local else "")
             if self.map.field else "field           corners not set",
+            f"local field     {num(st[36])} x {num(st[37])} m, rover at arming x {num(st[38])}  y {num(st[39])}"
+            if len(st) >= 40 and st[36] > 0 else "local field     - (older firmware)",
             f"rover (EKF)     x {num(st[6])}  y {num(st[7])}  angle {num(st[8], '{:.0f}')}",
             f"antenna (GPS)   " + (f"x {self.map.antenna[0]:.2f}  y {self.map.antenna[1]:.2f}"
                                    if self.map.antenna else "-"),
