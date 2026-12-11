@@ -3,13 +3,14 @@ watch the rover drive it. Temporary, for testing.
 
 The robot side is INAV src/main/mavlink/mavlink_adum_path.h (ADUM fork, adum_path = ON):
   - here -> robot: COMMAND_INT command 61310, param1 = action (1 corner, 2 obstacle, 3 clear obstacles, 4 aircraft,
-    5 clear aircraft, 6 goal, 7 send all, 8 save, 9 plan now). frame 0: x/y = lat/lon degE7, param4 = heading.
+    5 clear aircraft, 6 goal, 7 send all, 8 save, 9 plan now, 10 local test mode on/off). frame 0: x/y = lat/lon degE7, param4 = heading.
     frame 1: x/y = field mm, param4 = field angle.
   - robot -> here: DEBUG_FLOAT_ARRAY "path_stat" (2 Hz), "path_obs" and "path_dots" (after every plan).
 
 The map is north-up: field points are turned into metres north and east of field corner 1.
 In the robot's local test mode (INAV adum_path local on, no GPS) the field is measured from the arming point instead:
 the map then has the rover's forward direction at arming (+x) up and +y to the left, and the antenna is not shown.
+Everything is then placed at field x / y (click the map), and "Plan from x / y" plans from a field point.
 """
 from __future__ import annotations
 
@@ -22,11 +23,11 @@ from PySide6 import QtCore, QtGui, QtWidgets
 CMD_ADUM_PATH = 61310
 FRAME_GPS, FRAME_FIELD = 0, 1
 ACTION = {"corner": 1, "obstacle": 2, "clear_obstacles": 3, "aircraft": 4, "clear_aircraft": 5, "goal": 6,
-          "send": 7, "save": 8, "plan": 9}
+          "send": 7, "save": 8, "plan": 9, "local": 10}
 CM_PER_E7 = 1.113195            # INAV: cm per 1e-7 degree of latitude
 PLAN_STATUS = ["idle", "running", "OK", "bad config", "start blocked", "goal blocked", "no path", "route too long",
                "no smooth path", "path too long"]
-TRIGGER = ["off", "no field", "no goal", "waiting for EKF READY", "planned"]
+TRIGGER = ["off", "no field", "no goal", "waiting for EKF (READY, or armed in local mode)", "planned"]
 DRIVE = ["off", "waiting", "DRIVING", "TURNING", "PARKED", "NO PATH", "STOPPED"]
 ACK = {0: "accepted", 1: "temporarily rejected", 2: "denied (armed or adum_path OFF)", 3: "unsupported",
        4: "failed (no field, list full or bad numbers)"}
@@ -225,6 +226,7 @@ class PathPanel(QtWidgets.QWidget):
         self.data = PathData()
         self.listening_link = None
         self.shown_ack = None
+        self.was_local = False
         layout = QtWidgets.QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.map = PathMap()
@@ -233,7 +235,14 @@ class PathPanel(QtWidgets.QWidget):
         side = QtWidgets.QVBoxLayout()
         layout.addLayout(side, 2)
 
-        corner_box = QtWidgets.QGroupBox("Field corners (disarmed; walk the antenna to each corner)")
+        local_box = QtWidgets.QGroupBox("Local test mode: no GPS, field from the arming point (disarmed)")
+        row = QtWidgets.QHBoxLayout(local_box)
+        row.addWidget(self._button("Local ON", lambda: self.command("local", FRAME_FIELD, 1)))
+        row.addWidget(self._button("Local OFF", lambda: self.command("local", FRAME_FIELD, 0)))
+        row.addWidget(self._button("Save", lambda: self.command("save")))
+        side.addWidget(local_box)
+
+        self.corner_box = corner_box = QtWidgets.QGroupBox("Field corners (disarmed; walk the antenna to each corner)")
         row = QtWidgets.QHBoxLayout(corner_box)
         self.corner = QtWidgets.QComboBox()
         self.corner.addItems(["corner 1 (0,0)", "corner 2 (+x)", "corner 3", "corner 4 (+y)"])
@@ -267,7 +276,8 @@ class PathPanel(QtWidgets.QWidget):
         actions.addWidget(self._button("Clear obstacles", lambda: self.command("clear_obstacles")), 0, 0)
         actions.addWidget(self._button("Clear aircraft", lambda: self.command("clear_aircraft")), 0, 1)
         actions.addWidget(self._button("Plan from antenna (disarmed)", self.plan_from_antenna), 1, 0)
-        actions.addWidget(self._button("Fetch path + obstacles", lambda: self.command("send")), 1, 1)
+        actions.addWidget(self._button("Plan from x / y (disarmed)", self.plan_from_xy), 1, 1)
+        actions.addWidget(self._button("Fetch path + obstacles", lambda: self.command("send")), 2, 0, 1, 2)
         side.addLayout(actions)
 
         self.status_label = QtWidgets.QLabel("-")
@@ -338,6 +348,9 @@ class PathPanel(QtWidgets.QWidget):
             self.command(kind, FRAME_FIELD, length, width, angle,
                          round(self.x.value() * 1000), round(self.y.value() * 1000))
             return
+        if self.was_local:
+            self.say("path: local test mode has no GPS: pick 'at field x / y' (or click the map)", "#d64545")
+            return
         antenna, field = self._antenna(), self._field()
         if not antenna or not field:
             self.say("path: needs the antenna position and the field (corners)", "#d64545")
@@ -353,6 +366,10 @@ class PathPanel(QtWidgets.QWidget):
             self.say("path: no antenna position", "#d64545")
             return
         self.command("plan", FRAME_GPS, 0, 0, 0, round(antenna[0] * 1e7), round(antenna[1] * 1e7))
+
+    def plan_from_xy(self) -> None:
+        """Plan now from field x / y (robot disarmed); works without GPS, e.g. in local test mode."""
+        self.command("plan", FRAME_FIELD, 0, 0, 0, round(self.x.value() * 1000), round(self.y.value() * 1000))
 
     def _listen(self) -> None:
         """Attach the message listener to the current link (again after a reconnect)."""
@@ -377,6 +394,10 @@ class PathPanel(QtWidgets.QWidget):
         self.map.field = Field(st) if st and st[17] else None
         local = bool(st and len(st) > 35 and st[35])
         antenna = None if local else self._antenna()      # the local field has no GPS
+        if local and not self.was_local:
+            self.source.setCurrentIndex(1)                # place things at field x / y
+        self.was_local = local
+        self.corner_box.setEnabled(not local)
         self.map.antenna = self.map.field.from_gps(*antenna) if antenna and self.map.field else None
         if ack and ack != self.shown_ack:
             self.shown_ack = ack
