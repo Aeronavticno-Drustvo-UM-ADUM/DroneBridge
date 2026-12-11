@@ -58,6 +58,8 @@ class PathData:
         if kind != "DEBUG_FLOAT_ARRAY":
             return
         data = list(msg.data)
+        if not all(math.isfinite(v) for v in data[:3]):
+            return      # not from this firmware: the counters are always numbers
         with self.lock:
             if msg.name == "path_stat":
                 self.status = data
@@ -106,6 +108,20 @@ class Field:
         a = math.radians(field_angle_deg)
         north, east = self.to_north_east(math.cos(a), math.sin(a))
         return math.degrees(math.atan2(east, north)) % 360
+
+
+def finite(*values) -> bool:
+    """True when every value is a normal number (not NaN or infinity)."""
+    return all(math.isfinite(v) for v in values)
+
+
+def field_of(status: list[float] | None) -> Field | None:
+    """The field of a path_stat array, or None when it has none or its numbers are not usable."""
+    if not status or status[17] != 1:
+        return None
+    if not finite(*status[18:28]) or not (status[18] > 0 and status[19] > 0):
+        return None
+    return Field(status)
 
 
 def rect_corners(x, y, length, width, angle_deg):
@@ -186,19 +202,22 @@ class PathMap(QtWidgets.QWidget):
         painter.drawText(self.to_screen(f.size_x, 0) + QtCore.QPointF(4, -4), "2 (+x)")
         painter.drawText(self.to_screen(0, f.size_y) + QtCore.QPointF(4, -4), "4 (+y)")
         for x, y, length, width, angle in self.obstacles:
+            if not finite(x, y, length, width, angle):
+                continue
             self._polygon(painter, rect_corners(x, y, length, width, angle), QtGui.QPen(QtGui.QColor("#a33"), 1),
                           QtGui.QColor(214, 69, 69, 90))
-        if st and not math.isnan(st[28]):
+        if st and finite(*st[28:33]):
             x, y, length, width, angle = st[28:33]
             self._polygon(painter, rect_corners(x, y, length, width, angle), QtGui.QPen(QtGui.QColor("#236"), 2),
                           QtGui.QColor(60, 100, 200, 90))
             a = math.radians(angle)
             painter.drawLine(self.to_screen(x, y), self.to_screen(x + length / 2 * math.cos(a),
                                                                   y + length / 2 * math.sin(a)))
-        if len(self.dots) > 1:
+        dots = [(x, y) for x, y in self.dots if finite(x, y)]
+        if len(dots) > 1:
             painter.setPen(QtGui.QPen(QtGui.QColor("#2e9e4f"), 2))
-            painter.drawPolyline(QtGui.QPolygonF([self.to_screen(x, y) for x, y in self.dots]))
-        if st and not math.isnan(st[9]):
+            painter.drawPolyline(QtGui.QPolygonF([self.to_screen(x, y) for x, y in dots]))
+        if st and finite(st[9], st[10]):
             p = self.to_screen(st[9], st[10])
             painter.setPen(QtGui.QPen(QtGui.QColor("#2e9e4f"), 2))
             painter.drawLine(p + QtCore.QPointF(-6, -6), p + QtCore.QPointF(6, 6))
@@ -207,7 +226,7 @@ class PathMap(QtWidgets.QWidget):
             painter.setPen(QtCore.Qt.NoPen)
             painter.setBrush(QtGui.QColor("#d98a1c"))
             painter.drawEllipse(self.to_screen(*self.antenna), 4, 4)
-        if st and not math.isnan(st[6]):
+        if st and finite(st[6], st[7], st[8]):
             x, y, a = st[6], st[7], math.radians(st[8])
             painter.setPen(QtGui.QPen(QtGui.QColor("#000"), 2))
             painter.setBrush(QtCore.Qt.NoBrush)
@@ -259,7 +278,7 @@ class PathPanel(QtWidgets.QWidget):
         self.source = QtWidgets.QComboBox()
         self.source.addItems(["at the antenna (GPS)", "at field x / y"])
         form.addRow("where", self.source)
-        self.x, self.y = self._spin(-50, 50, 0.0, " m"), self._spin(-50, 50, 0.0, " m")
+        self.x, self.y = self._spin(-1000, 1000, 0.0, " m"), self._spin(-1000, 1000, 0.0, " m")   # firmware limit
         xy = QtWidgets.QHBoxLayout()
         xy.addWidget(self.x)
         xy.addWidget(self.y)
@@ -301,6 +320,8 @@ class PathPanel(QtWidgets.QWidget):
 
     def _clicked(self, x: float, y: float) -> None:
         """A map click fills field x / y and switches 'where' to the field point."""
+        if not finite(x, y):
+            return
         self.x.setValue(x)
         self.y.setValue(y)
         self.source.setCurrentIndex(1)
@@ -317,7 +338,7 @@ class PathPanel(QtWidgets.QWidget):
         """The field from the latest status, or None."""
         with self.data.lock:
             st = self.data.status
-        return Field(st) if st and st[17] else None
+        return field_of(st)
 
     def command(self, action: str, frame: int = FRAME_FIELD, p2: float = 0, p3: float = 0, p4: float = 0,
                 x: int = 0, y: int = 0) -> bool:
@@ -386,12 +407,14 @@ class PathPanel(QtWidgets.QWidget):
         with self.data.lock:
             st = list(self.data.status) if self.data.status else None
             age = time.monotonic() - self.data.status_time
-            self.map.obstacles = [self.data.obstacles[i] for i in sorted(self.data.obstacles)]
-            self.map.dots = [self.data.dots[i] for i in sorted(self.data.dots)]
-            dots_have, dots_total = len(self.data.dots), self.data.dot_count
+            # Only up to the latest counts: entries of a longer old list stay if a first chunk was lost.
+            self.map.obstacles = [self.data.obstacles[i] for i in sorted(self.data.obstacles)
+                                  if i < self.data.obstacle_count]
+            self.map.dots = [self.data.dots[i] for i in sorted(self.data.dots) if i < self.data.dot_count]
+            dots_have, dots_total = len(self.map.dots), self.data.dot_count
             ack = self.data.last_ack
         self.map.status = st
-        self.map.field = Field(st) if st and st[17] else None
+        self.map.field = field_of(st)
         local = bool(st and len(st) > 35 and st[35])
         antenna = None if local else self._antenna()      # the local field has no GPS
         if local and not self.was_local:
@@ -407,8 +430,14 @@ class PathPanel(QtWidgets.QWidget):
             self.status_label.setText("no path_stat from the robot (adum_path = ON? MAVLink 2? CLI closed?)")
             return
 
+        def whole(value):
+            """A float as a whole number, or '-' for NaN / infinity."""
+            return str(int(value)) if math.isfinite(value) else "-"
+
         def name(table, value):
             """Table entry for a float index, or the number."""
+            if not math.isfinite(value):
+                return "-"
             i = int(value)
             return table[i] if 0 <= i < len(table) else str(i)
 
@@ -419,19 +448,19 @@ class PathPanel(QtWidgets.QWidget):
         lines = [
             f"status age      {age:.1f} s   {'ARMED' if st[34] else 'disarmed'}"
             + ("   LOCAL TEST MODE (no GPS, field from the arming point)" if local else ""),
-            f"plan            #{int(st[0])}  {name(PLAN_STATUS, st[2])}, {int(st[4])} dots "
+            f"plan            #{whole(st[0])}  {name(PLAN_STATUS, st[2])}, {whole(st[4])} dots "
             f"(have {dots_have}/{dots_total})",
             f"NAV WP trigger  {name(TRIGGER, st[1])}",
-            f"drive           {name(DRIVE, st[3])}   speed setting {int(st[33])} cm/s",
-            f"obstacles       {int(st[5])}   aircraft {'set' if not math.isnan(st[28]) else 'not set'}",
+            f"drive           {name(DRIVE, st[3])}   speed setting {whole(st[33])} cm/s",
+            f"obstacles       {whole(st[5])}   aircraft {'set' if finite(*st[28:33]) else 'not set'}",
             f"field           {num(st[18])} x {num(st[19])} m" + ("  (x = forward at arming, y = left)" if local else "")
-            if st[17] else "field           corners not set",
+            if self.map.field else "field           corners not set",
             f"rover (EKF)     x {num(st[6])}  y {num(st[7])}  angle {num(st[8], '{:.0f}')}",
             f"antenna (GPS)   " + (f"x {self.map.antenna[0]:.2f}  y {self.map.antenna[1]:.2f}"
                                    if self.map.antenna else "-"),
             f"goal            x {num(st[9])}  y {num(st[10])}",
             f"speed           target {st[11]:.3f}  measured {st[12]:.3f} m/s",
-            f"throttle / yaw  {int(st[13])}  {st[14]:+.1f} deg/s",
+            f"throttle / yaw  {whole(st[13])}  {st[14]:+.1f} deg/s",
             f"off path / left {st[15]:.3f} m  {st[16]:.2f} m",
         ]
         self.status_label.setText("\n".join(lines))
