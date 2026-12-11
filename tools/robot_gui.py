@@ -16,6 +16,8 @@ Nothing is a continuous stream. Every command sets RC channels on the robot for 
 Channel numbers and values come from robot_gui.json (INAV Receiver tab order: 1 Roll 2 Pitch 3 Yaw 4 Throttle 5 AUX1).
 GPS tab: track map in metres, fix type and accuracy, precision (CEP50/CEP95/2DRMS), time to fix.
 Mission tab: make waypoints, send / read back, start and pause NAV WP (mission_widgets.py).
+Path tab: ADUM path field corners, obstacles and aircraft (at the antenna or a map click), plan, fetch and watch the
+planned path drive (path_widgets.py, INAV adum_path = ON). Temporary, for testing.
 Logging (default, --no-log turns it off): every connection writes logs/session_<time>/ with mavlink.tlog (everything
 received and sent, timestamped; QGC / Mission Planner / pymavlink read it), gps.csv + gps.gpx (every ADUM_GPS_PVT
 solution), events.txt (every line of the message window) and a mission_<time>.json for every mission sent.
@@ -37,8 +39,9 @@ try:
     from PySide6 import QtCore, QtGui, QtWidgets
     import gps_widgets  # noqa: E402  (needs PySide6)
     import mission_widgets  # noqa: E402  (needs PySide6)
+    import path_widgets  # noqa: E402  (needs PySide6)
 except ImportError:  # pragma: no cover - reported in main()
-    QtCore = QtGui = QtWidgets = gps_widgets = mission_widgets = None
+    QtCore = QtGui = QtWidgets = gps_widgets = mission_widgets = path_widgets = None
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "robot_gui.json"
 # NAV WP on CH12 (INAV aux 3 28 7 1700 2100); CH7 1500 is neither MANUAL nor HEADING HOLD (MANUAL blocks NAV WP)
@@ -132,6 +135,8 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
                                                           lambda: self.heartbeat_box.isChecked(),
                                                           log_mission=self.logger.save_mission)
         self.tabs.addTab(self.mission_panel, "Mission")
+        self.path_panel = path_widgets.PathPanel(lambda: self.link, self.say)
+        self.tabs.addTab(self.path_panel, "Path")
         root.addWidget(self.tabs, 1)
         self.log.setFocusPolicy(QtCore.Qt.NoFocus)
         self.log.setMaximumHeight(160)
@@ -588,6 +593,8 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
             self.gps_panel.refresh(s.get("gps"))
         if self.tabs.currentWidget() is self.mission_panel or self.mission_panel.run_phase:
             self.mission_panel.refresh(s)
+        if self.tabs.currentWidget() is self.path_panel:
+            self.path_panel.refresh(s)
         if s.get("speed") is not None:
             self.values["speed"].setText(f"{s['speed']:.2f} m/s, {s['heading']} deg")
         radio = [f"RC RSSI {s['rssi']} %" if s.get("rssi") is not None else None,
