@@ -64,6 +64,10 @@ class PathData:
             if msg.name == "path_stat":
                 self.status = data
                 self.status_time = time.monotonic()
+                # A newer plan (data[0]), or a plan without dots (data[4]): the route drawn so far is old.
+                if int(data[0]) != self.dots_plan or not data[4] > 0:
+                    self.dots = {}
+                    self.dot_count = 0
             elif msg.name == "path_obs":
                 first, count = int(data[0]), int(data[1])
                 if first == 0:
@@ -81,6 +85,21 @@ class PathData:
                 for i in range(18):
                     if first + i < count:
                         self.dots[first + i] = (data[3 + 2 * i], data[4 + 2 * i])
+
+
+def pieces_of_route(dots: list) -> list[list[tuple[float, float]]]:
+    """Split the route where a dot is missing (None) or not a number, so no line joins across a gap."""
+    pieces, piece = [], []
+    for dot in dots:
+        if dot is None or not finite(*dot):
+            if piece:
+                pieces.append(piece)
+            piece = []
+        else:
+            piece.append(dot)
+    if piece:
+        pieces.append(piece)
+    return pieces
 
 
 class Field:
@@ -145,7 +164,7 @@ class PathMap(QtWidgets.QWidget):
         self.field: Field | None = None
         self.status: list[float] | None = None
         self.obstacles: list[tuple] = []
-        self.dots: list[tuple[float, float]] = []
+        self.dots: list[tuple[float, float] | None] = []     # None: not received
         self.antenna: tuple[float, float] | None = None
         self.on_click = None
         self._scale = 1.0
@@ -213,10 +232,10 @@ class PathMap(QtWidgets.QWidget):
             a = math.radians(angle)
             painter.drawLine(self.to_screen(x, y), self.to_screen(x + length / 2 * math.cos(a),
                                                                   y + length / 2 * math.sin(a)))
-        dots = [(x, y) for x, y in self.dots if finite(x, y)]
-        if len(dots) > 1:
-            painter.setPen(QtGui.QPen(QtGui.QColor("#2e9e4f"), 2))
-            painter.drawPolyline(QtGui.QPolygonF([self.to_screen(x, y) for x, y in dots]))
+        painter.setPen(QtGui.QPen(QtGui.QColor("#2e9e4f"), 2))
+        for piece in pieces_of_route(self.dots):
+            if len(piece) > 1:
+                painter.drawPolyline(QtGui.QPolygonF([self.to_screen(x, y) for x, y in piece]))
         if st and finite(st[9], st[10]):
             p = self.to_screen(st[9], st[10])
             painter.setPen(QtGui.QPen(QtGui.QColor("#2e9e4f"), 2))
@@ -410,8 +429,9 @@ class PathPanel(QtWidgets.QWidget):
             # Only up to the latest counts: entries of a longer old list stay if a first chunk was lost.
             self.map.obstacles = [self.data.obstacles[i] for i in sorted(self.data.obstacles)
                                   if i < self.data.obstacle_count]
-            self.map.dots = [self.data.dots[i] for i in sorted(self.data.dots) if i < self.data.dot_count]
-            dots_have, dots_total = len(self.map.dots), self.data.dot_count
+            # None where a dot has not arrived (lost chunk): the map does not draw a line across it.
+            self.map.dots = [self.data.dots.get(i) for i in range(self.data.dot_count)]
+            dots_have, dots_total = len(self.data.dots), self.data.dot_count
             ack = self.data.last_ack
         self.map.status = st
         self.map.field = field_of(st)
