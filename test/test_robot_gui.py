@@ -38,6 +38,105 @@ class CommandCheckTest(unittest.TestCase):
                 ok(pairs, ms)
 
 
+
+class StreamsTest(unittest.TestCase):
+    """Telemetry rate requests are opt-in, and handed back to the robot's defaults when switched off or closed."""
+
+    def setUp(self):
+        import pty
+        import termios
+        import tty
+        from pymavlink.dialects.v20 import common
+        self.common = common
+        self.master, slave = pty.openpty()
+        tty.setraw(self.master)
+        tty.setraw(slave)
+        self.slave_name = os.ttyname(slave)
+        self.slave = slave
+        self.robot = common.MAVLink(None, srcSystem=1, srcComponent=1)
+        self.parser = common.MAVLink(None)
+        self.parser.robust_parsing = True
+        self.termios = termios
+        # The robot side reads all the time (like a real port), so the link's writes never block
+        import threading
+        self.lock = threading.Lock()
+        self.seen: list = []
+        self.reading = True
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def tearDown(self):
+        self.reading = False
+        self.reader.join(timeout=1)
+        os.close(self.master)
+        os.close(self.slave)
+
+    def _read(self):
+        """Collect every SET_MESSAGE_INTERVAL command the link writes as (msgid, interval_us)."""
+        import select
+        while self.reading:
+            if not select.select([self.master], [], [], 0.05)[0]:
+                continue
+            try:
+                data = os.read(self.master, 4096)
+            except OSError:
+                return
+            for m in self.parser.parse_buffer(data) or []:
+                if m.get_type() == "COMMAND_LONG" and m.command == robot_link.CMD_SET_MESSAGE_INTERVAL:
+                    with self.lock:
+                        self.seen.append((int(m.param1), m.param2))
+
+    def pump(self, seconds: float) -> list:
+        """Send robot heartbeats for SECONDS and return every COMMAND_LONG SET_MESSAGE_INTERVAL the link sent."""
+        import time
+        out, end = [], time.monotonic() + seconds
+        while time.monotonic() < end:
+            hb = self.robot.heartbeat_encode(10, 0, 0, 0, 3).pack(self.robot)
+            os.write(self.master, hb)
+            time.sleep(0.05)
+        return self.drain()
+
+    def drain(self) -> list:
+        """Return (and forget) the SET_MESSAGE_INTERVAL commands collected so far."""
+        import time
+        time.sleep(0.1)
+        with self.lock:
+            found, self.seen = self.seen, []
+        return found
+
+    def test_off_by_default_sends_no_requests(self):
+        link = robot_link.RobotLink(self.slave_name, 115200, heartbeat=False)
+        try:
+            self.assertEqual(self.pump(1.0), [])
+        finally:
+            link.close()
+        self.assertEqual(self.drain(), [])
+
+    def test_on_then_close_hands_rates_back(self):
+        import time
+        link = robot_link.RobotLink(self.slave_name, 115200, heartbeat=False, streams=True)
+        try:
+            asked = self.pump(1.5)
+        finally:
+            link.close()
+        released = self.drain()
+        self.assertEqual({m for m, _ in asked}, set(robot_link.STREAMS))
+        self.assertTrue(all(v != 0 for _, v in asked))
+        self.assertEqual(released, [(m, 0.0) for m in robot_link.STREAMS])
+
+    def test_switch_off_live_hands_rates_back(self):
+        import time
+        link = robot_link.RobotLink(self.slave_name, 115200, heartbeat=False, streams=True)
+        try:
+            self.pump(1.0)
+            link.set_streams(False)
+            after = self.pump(1.0)
+            self.assertEqual(after, [(m, 0.0) for m in robot_link.STREAMS])
+            self.assertEqual(self.pump(0.5), [])          # stays quiet after that
+        finally:
+            link.close()
+        self.assertEqual(self.drain(), [])                # nothing more to hand back on close
+
 class GpsQualityTest(unittest.TestCase):
     """ADUM_GPS_PVT decoding and the 60 s summary."""
 
@@ -53,6 +152,20 @@ class GpsQualityTest(unittest.TestCase):
         self.assertAlmostEqual(p["lat"], 46.5192818)
         unknown = robot_link.decode_pvt(self.payload(sats=255, h_acc_mm=0xFFFFFFFF, pdop=0xFFFF))
         self.assertEqual((unknown["sats"], unknown["h_acc_cm"], unknown["pdop"]), (None, None, None))
+
+    def test_decode_dialect_v2_corr_age(self):
+        """59-byte payload carries corr_age (0.1 s); 57-byte (older sender) and trimmed payloads read as unknown."""
+        base = self.payload()
+        self.assertEqual(robot_link.decode_pvt(base + (25).to_bytes(2, "little"))["corr_age_s"], 2.5)
+        self.assertIsNone(robot_link.decode_pvt(base)["corr_age_s"])
+        self.assertIsNone(robot_link.decode_pvt(base + b"\0\0")["corr_age_s"])
+        trimmed = robot_link.decode_pvt(base[:20])                  # MAVLink 2 dropped trailing zero bytes
+        self.assertEqual((trimmed["fix"], trimmed["h_acc_cm"], trimmed["corr_age_s"]), (0, 0.0, None))
+        self.assertAlmostEqual(trimmed["lat"], 46.5192818)
+        import dbconsole
+        d = dbconsole.decode_adum_gps_pvt(base + (10).to_bytes(2, "little"))
+        self.assertEqual((d["corr_age_s"], d["fix"], d["sats"]), (1.0, 6, 26))
+        self.assertIsNone(dbconsole.decode_adum_gps_pvt(base)["corr_age_s"])
 
     def test_summary(self):
         q = robot_link.GpsQuality()

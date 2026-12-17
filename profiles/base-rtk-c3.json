@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "name": "base-c3-xiao-wroom",
+  "name": "base-rtk-c3",
   "target": "esp32c3",
   "role": "base",
   "link_group": "field-link-1",
@@ -17,7 +17,7 @@
     "wifi_chan": 6,
     "wifi_en_gn": 0,
     "espnow_v2": 1,
-    "espnow_air2air": 0,
+    "espnow_air2air": 1,
     "baud": 230400,
     "gpio_tx": 5,
     "gpio_rx": 4,
@@ -42,10 +42,6 @@
     "wifi_pass": {
       "env": "DB_DEVICE_ADMIN_PASSWORD"
     }
-  },
-  "identity": {
-    "rover_sysid": 11,
-    "plane_sysid": 21
   },
   "notes": "Seeed XIAO ESP32-C3 (MAC 1c:db:d4:ea:d0:c4) as the RTK base GND. Main UART1 MAVLink 230400 to the fixme station WROOM: D3/GPIO5 TX -> WROOM RX, D2/GPIO4 RX <- WROOM TX (measured). Everything the AIRs (rovers) send is forwarded there. Base F9P UART1 TX -> D7/GPIO20 (UART0 RX, raw RTCM3, 115200), D6/GPIO21 = F9P RX (unused). USB management. Built from 6b807de."
 }

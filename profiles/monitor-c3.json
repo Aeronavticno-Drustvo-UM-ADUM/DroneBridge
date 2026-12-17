@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "name": "gnd-c3-xiao-usb",
+  "name": "monitor-c3",
   "target": "esp32c3",
   "role": "monitor",
   "link_group": "field-link-1",
@@ -17,7 +17,7 @@
     "wifi_chan": 6,
     "wifi_en_gn": 0,
     "espnow_v2": 1,
-    "espnow_air2air": 0,
+    "espnow_air2air": 1,
     "baud": 115200,
     "gpio_tx": 5,
     "gpio_rx": 4,
@@ -40,9 +40,5 @@
       "env": "DB_DEVICE_ADMIN_PASSWORD"
     }
   },
-  "identity": {
-    "rover_sysid": 11,
-    "plane_sysid": 21
-  },
-  "notes": "Seeed XIAO ESP32-C3 (MAC 1c:db:d4:ea:d9:4c) as the robot GND on the computer's USB: MAVLink both ways (robot_gui.py, rtk_dashboard.py, GCS). Pairs with air-c3-xiao-rtcm (field-link-1). UART0 console on GPIO21/20 (log only), management OFF: provision with --factory-provision-nvs. Built from 6b807de."
+  "notes": "Seeed XIAO ESP32-C3 (MAC 1c:db:d4:ea:d9:4c) as the robot GND on the computer's USB: MAVLink both ways (robot_gui.py, rtk_dashboard.py, GCS). Pairs with air-robot-c3 (field-link-1). UART0 console on GPIO21/20 (log only), management OFF: provision with --factory-provision-nvs. Built from 6b807de."
 }

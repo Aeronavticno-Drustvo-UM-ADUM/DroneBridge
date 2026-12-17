@@ -160,7 +160,7 @@ class GpsTabTest(unittest.TestCase):
         window = self.gui.MainWindow(self.gui.load_config(CONFIG), CONFIG, None)
         try:
             panel = window.gps_panel
-            self.assertEqual(window.tabs.count(), 3)          # Robot, GPS map + log, Mission
+            self.assertEqual(window.tabs.count(), 4)          # Robot, GPS map + log, Mission, Path
             panel.refresh(None)
             panel.map.grab()
             quality = robot_link.GpsQuality()

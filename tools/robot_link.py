@@ -30,6 +30,7 @@ CMD_CHANNEL_SET = 61300
 CMD_RELEASE_ALL = 61301
 CMD_ARM_DISARM = 400            # MAV_CMD_COMPONENT_ARM_DISARM
 CMD_SET_MESSAGE_INTERVAL = 511  # MAV_CMD_SET_MESSAGE_INTERVAL
+ROBOT_SYSID = 2     # MAVLink system id of the robot's INAV (its mavlink_sysid); the plane INAV is 11
 ADUM_GPS_PVT_ID, ADUM_GPS_PVT_CRC_EXTRA = 13000, 116
 ADUM_AUX_CHANNELS_ID, ADUM_AUX_CHANNELS_CRC_EXTRA = 13002, 190
 
@@ -57,9 +58,11 @@ PLANE_MODES = {0: "MANUAL", 2: "STABILIZE", 4: "ACRO", 5: "FBWA", 6: "FBWB", 7: 
 MISSION_STATES = {0: "unknown", 1: "no mission", 2: "not started", 3: "active", 4: "paused", 5: "complete"}
 GPS_FIX = {0: "no GPS", 1: "no fix", 2: "2D", 3: "3D", 4: "DGPS", 5: "RTK float", 6: "RTK fixed", 7: "static",
            8: "PPP"}
-# Telemetry asked for on connect (message id: rate Hz), all standard INAV streams
-# Telemetry rates asked from the robot (Hz; -1 = off). INAV takes MAV_CMD_SET_MESSAGE_INTERVAL for these, up to 50 Hz,
-# and forgets them at every reboot, so they are asked again after one (and every STREAMS_REPEAT_S anyway).
+# Extra telemetry rates (Hz; -1 = off), asked from the robot only when streams are switched on (off by default: the
+# link then only carries what INAV sends by itself). INAV takes MAV_CMD_SET_MESSAGE_INTERVAL for these, up to 50 Hz,
+# keeps them until it reboots (also after this tool closes), and forgets them at every reboot, so they are asked
+# again after one (and every STREAMS_REPEAT_S anyway). Switching streams off, disconnecting and closing send
+# interval 0 for each of them, which hands every message back to INAV's own configured rate.
 # ADUM_GPS_PVT is not in the list: INAV sends it once per GPS solution (10 Hz).
 STREAMS = {
     30: 20,     # ATTITUDE: roll/pitch/yaw and the gyro rates (heading analysis)
@@ -80,10 +83,14 @@ STREAMS_REPEAT_S = 20.0
 
 
 def decode_pvt(payload: bytes) -> dict:
-    """Decode an ADUM_GPS_PVT (13000) payload into SI-ish units; None for fields the sender marks unknown."""
+    """Decode an ADUM_GPS_PVT (13000) payload into SI-ish units; None for fields the sender marks unknown.
+
+    ADUM dialect v2: 59 bytes, the last two are the extension corr_age (0.1 s; 0 = not available). Shorter payloads
+    (older senders: 57 bytes, or MAVLink 2 trimmed trailing zeros) are zero-filled, as MAVLink 2 requires.
+    """
     import struct
     (time_usec, lat, lon, alt_msl, alt_ell, vel_n, vel_e, vel_d, heading, h_acc, v_acc, s_acc, pdop, fix, sats,
-     flags) = struct.unpack("<QiiiiiiiiIIIHBBB", payload.ljust(57, b"\0")[:57])
+     flags, corr_age) = struct.unpack("<QiiiiiiiiIIIHBBBH", payload.ljust(59, b"\0")[:59])
     unknown32 = 0xFFFFFFFF
     return {
         "fix": fix, "fix_name": GPS_FIX.get(fix, str(fix)), "sats": None if sats == 255 else sats,
@@ -93,6 +100,7 @@ def decode_pvt(payload: bytes) -> dict:
         "speed_mps": (vel_n ** 2 + vel_e ** 2) ** 0.5 / 1000, "flags": flags, "time_usec": time_usec,
         "alt_ell_m": alt_ell / 1000, "vel_n_mps": vel_n / 1000, "vel_e_mps": vel_e / 1000, "vel_d_mps": vel_d / 1000,
         "heading_deg": heading / 1e5 if flags & 4 else None,
+        "corr_age_s": corr_age / 10 if corr_age else None,
     }
 
 
@@ -154,7 +162,7 @@ class RobotLink:
     """One MAVLink connection: background reader, 2 Hz GCS heartbeat, telemetry snapshot and channel commands."""
 
     def __init__(self, device: str, baud: int = 115200, sysid: int = 255, compid: int = 190,
-                 target_system: int | None = None, heartbeat: bool = True):
+                 target_system: int | None = None, heartbeat: bool = True, streams: bool = False):
         from pymavlink import mavutil
         self.mavutil = mavutil
         self.conn = mavutil.mavlink_connection(device, baud=baud, source_system=sysid, source_component=compid,
@@ -183,7 +191,8 @@ class RobotLink:
         self.ack_event = threading.Condition(self.lock)
         self.rx_frames = 0
         self.last_rx = 0.0
-        self.streams_requested = False
+        self.streams_enabled = streams      # off = never ask the robot for telemetry rates (watch what it sends)
+        self.streams_requested = False      # rates were asked in this session (so they are handed back on close)
         self.streams_last = 0.0             # monotonic time of the last stream request
         self.streams_reason = ""            # why the last request was sent (shown in the snapshot)
         self.last_robot_hb: float | None = None
@@ -199,7 +208,14 @@ class RobotLink:
 
     # -- background work -------------------------------------------------------------------------------------
     def close(self) -> None:
-        """Stop the threads and close the port (channels the robot still holds end with the heartbeat)."""
+        """Hand requested telemetry rates back to the robot's defaults, stop the threads and close the port
+        (channels the robot still holds end with the heartbeat)."""
+        self.streams_enabled = False
+        if self.streams_requested:
+            # Bounded: a stalled port must not hang the window. Port gone = the robot keeps the rates until it reboots.
+            releaser = threading.Thread(target=self._release_quietly, name="robot-streams-close", daemon=True)
+            releaser.start()
+            releaser.join(timeout=1.5)
         self.running = False
         self.heart.join(timeout=2)
         self.reader.join(timeout=2)
@@ -232,7 +248,8 @@ class RobotLink:
                         self._send(self.conn.mav.heartbeat_send, mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID, 0, 0,
                                mav.MAV_STATE_ACTIVE)
                 # Requests can be lost on the radio: repeat them now and then while the robot is heard
-                if self.streams_requested and time.monotonic() - self.streams_last > STREAMS_REPEAT_S:
+                if (self.streams_enabled and self.streams_requested
+                        and time.monotonic() - self.streams_last > STREAMS_REPEAT_S):
                     self._request_streams_async("periodic")
             except Exception:  # noqa: BLE001 - port gone; the reader reports it
                 pass
@@ -279,11 +296,12 @@ class RobotLink:
             # First heartbeat, or the robot is back after a gap (reboot, link loss): ask for the rates again
             back = self.last_robot_hb is not None and now - self.last_robot_hb > 3.0
             self.last_robot_hb = now
-            if not self.streams_requested or back:
+            if self.streams_enabled and (not self.streams_requested or back):
                 self._request_streams_async("robot heard" if not self.streams_requested else "robot back after a gap")
         if kind == "SYSTEM_TIME" and src == self.target_system:
             # The FC's uptime going backwards = it rebooted and forgot the requested rates
-            if self.last_boot_ms is not None and msg.time_boot_ms + 2000 < self.last_boot_ms:
+            if (self.streams_enabled and self.last_boot_ms is not None
+                    and msg.time_boot_ms + 2000 < self.last_boot_ms):
                 self._request_streams_async("robot rebooted")
             self.last_boot_ms = msg.time_boot_ms
         if self.target_system is not None and src not in (self.target_system,) and kind not in ("RADIO_STATUS",):
@@ -344,15 +362,41 @@ class RobotLink:
     def request_streams(self) -> None:
         """Ask the robot for the rates in STREAMS (standard SET_MESSAGE_INTERVAL; interval -1 switches one off)."""
         for msgid, hz in STREAMS.items():
-            if not self.running:
+            if not self.running or not self.streams_enabled:
                 return
             self.command_long(CMD_SET_MESSAGE_INTERVAL, msgid, 1e6 / hz if hz > 0 else -1)
             time.sleep(0.03)
 
+    def release_streams(self) -> None:
+        """Hand every rate in STREAMS back to the robot's own default (SET_MESSAGE_INTERVAL with interval 0)."""
+        for msgid in STREAMS:
+            self.command_long(CMD_SET_MESSAGE_INTERVAL, msgid, 0)
+            time.sleep(0.03)
+        self.streams_requested = False
+        self.streams_reason = "handed back to the robot's defaults"
+
+    def _release_quietly(self) -> None:
+        """release_streams() for close(): a port that is already gone must not raise."""
+        try:
+            self.release_streams()
+        except Exception:  # noqa: BLE001 - port gone: nothing more to hand back
+            pass
+
+    def set_streams(self, on: bool) -> None:
+        """Switch the extra telemetry on (ask the rates now, and again after reboots and gaps) or off (hand the rates
+        back to the robot's defaults now, from a helper thread)."""
+        self.streams_enabled = on
+        if on:
+            self.streams_last = 0.0
+            if self.last_robot_hb is not None:
+                self._request_streams_async("switched on")
+        elif self.streams_requested:
+            threading.Thread(target=self.release_streams, name="robot-streams-off", daemon=True).start()
+
     def _request_streams_async(self, reason: str) -> None:
         """Send the stream requests from a helper thread (never from the reader), at most once per 2 s."""
         now = time.monotonic()
-        if now - self.streams_last < 2.0:
+        if not self.streams_enabled or now - self.streams_last < 2.0:
             return
         self.streams_requested = True
         self.streams_last = now
@@ -363,7 +407,7 @@ class RobotLink:
     def command_long(self, command: int, *params: float) -> None:
         """Send one COMMAND_LONG to the robot (params padded to seven)."""
         p = list(params) + [0.0] * (7 - len(params))
-        target = self.target_system if self.target_system is not None else 1
+        target = self.target_system if self.target_system is not None else ROBOT_SYSID
         self._send(self.conn.mav.command_long_send, target, self.target_component, command, 0, *p[:7])
 
     def set_channels(self, pairs: list[tuple[int, int]], duration_ms: int) -> None:
@@ -485,6 +529,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("device", help="serial port of the DroneBridge ground unit, or e.g. tcp:127.0.0.1:5764")
     ap.add_argument("--baud", type=int, default=115200)
+    ap.add_argument("--sysid", type=int, default=ROBOT_SYSID,
+                    help=f"MAVLink system id of the robot (default {ROBOT_SYSID}); other vehicles are ignored")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("status")
     s = sub.add_parser("set", help="set one channel: CHANNEL US MS (MS 0 = hold, aux only)")
@@ -493,7 +539,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("ms", type=int)
     sub.add_parser("release")
     a = ap.parse_args(argv)
-    link = RobotLink(a.device, a.baud)
+    link = RobotLink(a.device, a.baud, target_system=a.sysid)
     try:
         deadline = time.monotonic() + 5
         while link.get("HEARTBEAT") is None and time.monotonic() < deadline:

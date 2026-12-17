@@ -170,7 +170,7 @@ class _TlogFile:
 
 CSV_FIELDS = ["pc_time_utc", "pc_time_s", "gps_time_utc", "fix", "fix_name", "corrections", "sats", "lat", "lon",
               "alt_msl_m", "alt_ell_m", "h_acc_cm", "v_acc_cm", "s_acc_cms", "pdop", "speed_mps", "heading_deg",
-              "vel_n_mps", "vel_e_mps", "vel_d_mps", "flags"]
+              "vel_n_mps", "vel_e_mps", "vel_d_mps", "flags", "corr_age_s"]
 
 
 def gps_time_text(pvt: dict) -> str:
@@ -280,6 +280,7 @@ class GpsLogger:
                 value = pvt.get(key)
                 row[key] = "" if value is None else f"{value:.3f}"
             row["flags"] = pvt.get("flags", 0)
+            row["corr_age_s"] = "" if pvt.get("corr_age_s") is None else f"{pvt['corr_age_s']:.1f}"
             self.writer.writerow(row)
             self.rows += 1
             if pvt["fix"] >= 3 and not (pvt["lat"] == 0 and pvt["lon"] == 0):

@@ -40,9 +40,5 @@
       "env": "DB_DEVICE_ADMIN_PASSWORD"
     }
   },
-  "identity": {
-    "rover_sysid": 11,
-    "plane_sysid": 21
-  },
-  "notes": "Seeed XIAO ESP32-C3 as a USB-powered stand-in for the robot AIR, for link tests: no RTCM UART, so every received and validated RTCM frame comes out of its USB as MAVLink GPS_RTCM_DATA (#233), read by field_tests/rtcm_dropout/rtcm_range.py rx. Same radio settings as air-c3-xiao-rtcm. UART0 console on GPIO21/20 (log only), management OFF: provision with --factory-provision-nvs."
+  "notes": "Seeed XIAO ESP32-C3 as a USB-powered stand-in for the robot AIR, for link tests: no RTCM UART, so every received and validated RTCM frame comes out of its USB as MAVLink GPS_RTCM_DATA (#233), read by field_tests/rtcm_dropout/rtcm_range.py rx. Same radio settings as air-robot-c3. UART0 console on GPIO21/20 (log only), management OFF: provision with --factory-provision-nvs."
 }

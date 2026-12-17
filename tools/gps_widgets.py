@@ -422,6 +422,8 @@ class GpsPanel(QtWidgets.QWidget):
             self.latest = gps
             fix = gps["fix"]
             corrections = "corrections in use" if gps.get("flags", 0) & 2 else "no corrections"
+            if gps.get("corr_age_s") is not None:
+                corrections += f" ({gps['corr_age_s']:.1f} s old)"
             self.fix_label.setText(f"{gps['fix_name']}   {gps['sats'] if gps.get('sats') is not None else '-'} sats")
             self.fix_label.setStyleSheet(f"font-weight: bold; font-size: 18px; color: {FIX_COLORS.get(fix, '#888888')}")
             h_acc, v_acc = gps.get("h_acc_cm"), gps.get("v_acc_cm")

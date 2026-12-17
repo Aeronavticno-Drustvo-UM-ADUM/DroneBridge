@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "name": "air-evis",
+  "target": "esp32c3",
+  "role": "air",
+  "link_group": "field-link-1",
+  "build": {
+    "board": "generic",
+    "data": "uart",
+    "console": "usb",
+    "rtcm_uart": false,
+    "phy": "lr250k"
+  },
+  "runtime": {
+    "wifi_hostname": "db-air-plane",
+    "esp32_mode": 4,
+    "wifi_chan": 6,
+    "wifi_en_gn": 0,
+    "espnow_v2": 1,
+    "espnow_air2air": 1,
+    "baud": 230400,
+    "gpio_tx": 21,
+    "gpio_rx": 20,
+    "gpio_rts": 0,
+    "gpio_cts": 0,
+    "proto": 4,
+    "trans_pack_size": 200,
+    "serial_timeout": 5,
+    "rtcm_en": 0,
+    "mgmt_mode": 1,
+    "mgmt_baud": 115200,
+    "espnow_phy": 1,
+    "monitor_rx_all": 0
+  },
+  "secrets": {
+    "espnow_secret": {
+      "env": "DB_FIELD_LINK_SECRET"
+    },
+    "wifi_pass": {
+      "env": "DB_DEVICE_ADMIN_PASSWORD"
+    }
+  },
+  "notes": "Seeed XIAO ESP32-C3 as a generic plane AIR: MAVLink only, no RTCM. UART1 230400 to the plane FC's MAVLink UART on the same pins the RTK base uses for RTCM: D7/GPIO20 RX <- FC TX, D6/GPIO21 TX -> FC RX (GND to GND). Keeps GPIO9 (BOOT button) free, so the FC can not hold the board in download mode. GPIO21 is the ROM's UART0 TX, so the FC sees a few boot log bytes at power-up (ignored by its MAVLink parser). Same low-latency settings as air-robot-c3 (200-byte packets, 5 ms serial timeout). espnow_air2air=1 so it receives what the robot AIR sends (e.g. ADUM_GPS_PVT) and forwards it to the FC. USB console for management."
+}

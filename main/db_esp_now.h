@@ -32,6 +32,10 @@
 #define DB_ESPNOW_SEND_QUEUE_SIZE   16  // radio TX queue: room for bursts of packed RTCM next to telemetry
 #define DB_ESPNOW_RTCM_ENQUEUE_WAIT_MS 10   // how long a correction packet may wait for a free TX queue slot
 #define ESPNOW_MAXDELAY     512
+// GND -> AIR internal telemetry (RSSI and loss of each AIR as heard by the GND, 249 bytes on air): sent on a timer.
+// The AIR only uses it for the remote RSSI of its RADIO_STATUS, so 1 Hz is plenty. Sent whatever the link quality.
+#define DB_ESPNOW_INTERNAL_TELEMETRY_PERIOD_US 1000000LL
+#define DB_ESPNOW_INTERNAL_TELEMETRY_RETRY_US   10000LL   // send queue was full: try again after this long
 #define DB_ESPNOW_AES_KEY_LEN      256  // in bits 128 & 192 are supported by ESP32
 #define DB_ESPNOW_PAYLOAD_MAXSIZE DB_ESPNOW_LEGACY_PAYLOAD_MAX
 

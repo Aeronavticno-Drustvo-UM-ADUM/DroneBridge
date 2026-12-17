@@ -99,9 +99,10 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
     """Connection bar, telemetry on the left, controls on the right, messages at the bottom."""
 
     def __init__(self, config: dict, config_path: Path, device: str | None, sysid: int | None = None,
-                 log_on_connect: bool = False):
+                 log_on_connect: bool = False, streams: bool = False):
         super().__init__()
         self.log_on_connect = log_on_connect
+        self.streams_on_connect = streams   # initial state of the 'Extra telemetry' box
         self.track = gps_track.GpsTrack()
         self.logger = gps_track.GpsLogger()
         self.sysid = sysid
@@ -113,7 +114,10 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
         self.commanded: dict[int, tuple[float, int]] = {}   # channel -> (until, value) as sent, for the table
         self.shown_texts = 0
         self.setWindowTitle("Robot control (DroneBridge + INAV)")
-        self.resize(1150, 760)
+        # Open no bigger than the screen (minus menu bar and dock); every tab scrolls when the window is small.
+        screen = QtWidgets.QApplication.primaryScreen()
+        room = screen.availableGeometry() if screen else QtCore.QRect(0, 0, 1150, 760)
+        self.resize(min(1150, room.width()), min(760, room.height()))
 
         central = QtWidgets.QWidget()
         self.setCentralWidget(central)
@@ -122,8 +126,8 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
         robot_page = QtWidgets.QWidget()
         body = QtWidgets.QHBoxLayout(robot_page)
         body.setContentsMargins(0, 0, 0, 0)
-        body.addWidget(self._build_telemetry(), 1)
-        body.addWidget(self._build_controls(), 1)
+        body.addWidget(path_widgets.scrolling(self._build_telemetry()), 1)
+        body.addWidget(path_widgets.scrolling(self._build_controls()), 1)
         self.log = QtWidgets.QPlainTextEdit(readOnly=True, maximumBlockCount=500)
         self.gps_panel = gps_widgets.GpsPanel(self.track, self.logger, self.say)
         self.gps_panel.connection_getter = lambda: self.link.conn if self.link else None
@@ -137,10 +141,17 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
         self.tabs.addTab(self.mission_panel, "Mission")
         self.path_panel = path_widgets.PathPanel(lambda: self.link, self.say)
         self.tabs.addTab(self.path_panel, "Path")
-        root.addWidget(self.tabs, 1)
         self.log.setFocusPolicy(QtCore.Qt.NoFocus)
-        self.log.setMaximumHeight(160)
-        root.addWidget(self.log)
+        self.log.setMinimumHeight(40)
+        # Tabs above, messages below, with a handle to drag between them.
+        split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        split.setChildrenCollapsible(False)
+        split.addWidget(self.tabs)
+        split.addWidget(self.log)
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 0)
+        split.setSizes([600, 110])
+        root.addWidget(split, 1)
 
         self.repeat_timer = QtCore.QTimer(self, interval=int(config["repeat_ms"]), timeout=self.send_drive)
         self.ui_timer = QtCore.QTimer(self, interval=200, timeout=self.refresh)
@@ -166,8 +177,15 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
         self.heartbeat_box.setToolTip("Off = watch only: no GCS heartbeat and no commands. The robot has no RC receiver,\n"
                                       "so without this heartbeat it cannot arm, and an armed robot disarms (failsafe) after 2 s.")
         self.heartbeat_box.toggled.connect(self.set_heartbeat)
+        self.streams_box = QtWidgets.QCheckBox("Extra telemetry")
+        self.streams_box.setChecked(self.streams_on_connect)
+        self.streams_box.setToolTip("On = ask the robot for attitude (20 Hz), position and RC channels (10 Hz), VFR_HUD and\n"
+                                    "more. That adds about 2-3 KB/s on the radio and the robot's UART and can cost GPS PVT rate.\n"
+                                    "Off (default) = only what the robot sends by itself. Switching off, disconnecting and\n"
+                                    "closing hand the rates back to the robot's defaults.")
+        self.streams_box.toggled.connect(self.set_streams)
         self.link_label = QtWidgets.QLabel("not connected")
-        for w in (self.port, self.baud, rescan, self.connect_button, self.heartbeat_box):
+        for w in (self.port, self.baud, rescan, self.connect_button, self.heartbeat_box, self.streams_box):
             w.setFocusPolicy(QtCore.Qt.ClickFocus)
         bar.addWidget(QtWidgets.QLabel("Ground unit port:"))
         bar.addWidget(self.port)
@@ -175,6 +193,7 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
         bar.addWidget(rescan)
         bar.addWidget(self.connect_button)
         bar.addWidget(self.heartbeat_box)
+        bar.addWidget(self.streams_box)
         bar.addWidget(self.link_label, 1)
         return bar
 
@@ -341,7 +360,8 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
             return
         try:
             self.link = robot_link.RobotLink(self.port.currentText().strip(), int(self.baud.currentText()),
-                                             target_system=self.sysid, heartbeat=self.heartbeat_box.isChecked())
+                                             target_system=self.sysid, heartbeat=self.heartbeat_box.isChecked(),
+                                             streams=self.streams_box.isChecked())
         except Exception as exc:  # noqa: BLE001 - shown to the person, not raised
             self.say(f"cannot open {self.port.currentText()}: {exc}", RED)
             return
@@ -363,6 +383,14 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
             self.link.heartbeat_enabled = on
         self.say("heartbeat ON: robot control" if on else
                  "heartbeat OFF: watch only. The robot cannot arm; if armed it disarms (failsafe) in about 2 s", None if on else ORANGE)
+        self.setFocus()
+
+    def set_streams(self, on: bool) -> None:
+        """Extra telemetry on/off: ask the robot for the rates in robot_link.STREAMS, or hand them back."""
+        if self.link:
+            self.link.set_streams(on)
+        self.say("extra telemetry ON: attitude, position, RC channels asked from the robot" if on else
+                 "extra telemetry OFF: only what the robot sends by itself")
         self.setFocus()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt name
@@ -648,7 +676,8 @@ def gps_rows(g: dict | None) -> tuple[dict, str]:
         rows["gps_hist"] = (f"RTK fixed {g['pct_rtk_fixed']:.0f} %, RTK any {g['pct_rtk']:.0f} %, no fix {g['pct_no_3d']:.0f} %;"
                             f" horizontal {cm(g['h_acc_min_cm'])} / {cm(g['h_acc_avg_cm'])} / {cm(g['h_acc_max_cm'])}"
                             f" (min/avg/max, {g['window_s']:.0f} s)")
-        rows["gps_upd"] = f"{g['rate_hz']:.1f} Hz, last {g['age_s'] * 1000:.0f} ms ago (ADUM_GPS_PVT)"
+        rows["gps_upd"] = (f"{g['rate_hz']:.1f} Hz, last {g['age_s'] * 1000:.0f} ms ago (ADUM_GPS_PVT)"
+                           + (f", corrections {g['corr_age_s']:.1f} s old" if g.get("corr_age_s") is not None else ""))
     else:
         rows["gps_hist"] = "- (robot does not send ADUM_GPS_PVT: set mavlink_adum_gps_pvt = ON)"
         rows["gps_upd"] = "standard GPS_RAW_INT telemetry"
@@ -660,11 +689,15 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("device", nargs="?", help="port to preselect, e.g. /dev/cu.usbserial-594E0022891 (ESP32 ground unit, 460800) or " + SITL_PORT)
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    ap.add_argument("--sysid", type=int, default=1,
-                    help="MAVLink system id of the robot (default 1); other vehicles on the radio are ignored")
+    ap.add_argument("--sysid", type=int, default=robot_link.ROBOT_SYSID,
+                    help=f"MAVLink system id of the robot (default {robot_link.ROBOT_SYSID}); other vehicles on the "
+                         "radio are ignored")
     ap.add_argument("--no-log", action="store_true",
                     help="do not log automatically (default: every connection logs to logs/session_<time>/: "
                          "mavlink.tlog with everything received and sent, gps.csv, gps.gpx, events.txt, missions sent)")
+    ap.add_argument("--streams", action="store_true",
+                    help="start with 'Extra telemetry' on: ask the robot for attitude, position, RC channels and more "
+                         "(default off: only what the robot sends by itself)")
     ap.add_argument("--log", action="store_true", help=argparse.SUPPRESS)   # old flag: logging is the default now
     a = ap.parse_args(argv)
     if QtWidgets is None:
@@ -676,7 +709,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{a.config}: {exc}", file=sys.stderr)
         return 1
     app = QtWidgets.QApplication(sys.argv[:1])
-    window = MainWindow(config, a.config, a.device, a.sysid, log_on_connect=not a.no_log)
+    window = MainWindow(config, a.config, a.device, a.sysid, log_on_connect=not a.no_log, streams=a.streams)
     window.show()
     return app.exec()
 

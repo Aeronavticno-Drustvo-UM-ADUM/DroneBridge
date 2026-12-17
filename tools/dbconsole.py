@@ -237,13 +237,15 @@ def frame_source(frame: bytes) -> tuple[int, int]:
 
 
 def decode_adum_gps_pvt(payload: bytes) -> dict:
-    """Decode ADUM_GPS_PVT (#13000). Units as in u-blox NAV-PVT: degrees * 1e7, mm, mm/s."""
-    data = payload.ljust(57, b"\0")
+    """Decode ADUM_GPS_PVT (#13000), ADUM dialect v2 (59 bytes, last two = corr_age in 0.1 s, 0 = not available).
+    Units as in u-blox NAV-PVT: degrees * 1e7, mm, mm/s. Shorter payloads (57-byte older senders, MAVLink 2 trimmed
+    zeros) are zero-filled."""
+    data = payload.ljust(59, b"\0")
     (time_usec, lat, lon, alt_msl, alt_ell, vel_n, vel_e, vel_d, heading, h_acc, v_acc, s_acc, pdop, fix,
-     sats, flags) = struct.unpack("<QiiiiiiiiIIIHBBB", data[:57])
+     sats, flags, corr_age) = struct.unpack("<QiiiiiiiiIIIHBBBH", data[:59])
     return {"lat": lat / 1e7, "lon": lon / 1e7, "alt_msl_m": alt_msl / 1000, "fix": fix, "sats": sats,
             "h_acc_m": h_acc / 1000, "v_acc_m": v_acc / 1000, "speed_mps": (vel_n ** 2 + vel_e ** 2) ** 0.5 / 1000,
-            "flags": flags, "time_usec": time_usec}
+            "flags": flags, "time_usec": time_usec, "corr_age_s": corr_age / 10 if corr_age else None}
 
 
 def summarize(msg, frame: bytes) -> str:
@@ -376,7 +378,8 @@ class Link:
             pvt = decode_adum_gps_pvt(frame_payload(frame))
             name = "ADUM_GPS_PVT"
             summary = (f"fix {pvt['fix']} sats {pvt['sats']} hAcc {pvt['h_acc_m']:.3f} m "
-                       f"lat {pvt['lat']:.7f} lon {pvt['lon']:.7f} {pvt['speed_mps']:.1f} m/s")
+                       f"lat {pvt['lat']:.7f} lon {pvt['lon']:.7f} {pvt['speed_mps']:.1f} m/s"
+                       + (f" corr age {pvt['corr_age_s']:.1f} s" if pvt["corr_age_s"] is not None else ""))
         elif checked:
             try:
                 msg = self.mav.decode(bytearray(frame))
@@ -743,14 +746,18 @@ def mgmt_request(ser, command: str, params: dict | None, sequence: int, timeout:
 
 STAGE_LABELS = [
     ("serial_rx", "serial port in"), ("serial_error", "serial port errors"),
-    ("mav_valid", "MAVLink from serial"), ("mav_invalid", "bad MAVLink from serial"),
-    ("pvt_13000_valid", "ADUM_GPS_PVT from serial"),
+    ("mav_valid", "MAVLink from serial"), ("mav_unknown", "other MAVLink from serial"),
+    ("mav_invalid", "bad MAVLink from serial"),
+    # Counted on both paths (serial on the robot AIR / GND, radio on the plane AIR). Valid = unsigned, CRC good,
+    # payload 1..59 bytes (firmware with the dialect v2 check; older firmware counts only full 57-byte payloads).
+    ("pvt_13000_seen", "ADUM_GPS_PVT seen"), ("pvt_13000_valid", "ADUM_GPS_PVT valid"),
     ("rtcm_input", "RTCM bytes in"), ("rtcm_valid", "RTCM frames valid"), ("rtcm_skipped", "RTCM junk skipped"),
     ("radio_queued", "radio: queued"), ("radio_queue_drop", "radio: queue full, dropped"),
     ("radio_submitted", "radio: sent"), ("radio_submit_fail", "radio: send refused"),
     ("radio_tx_callback_ok", "radio: send done"), ("radio_tx_callback_fail", "radio: send failed"),
     ("radio_rx_accepted", "radio: received"), ("radio_rx_rejected", "radio: rejected"),
-    ("radio_mav_valid", "MAVLink from radio"), ("radio_mav_invalid", "bad MAVLink from radio"),
+    ("radio_mav_valid", "MAVLink from radio"), ("radio_mav_unknown", "other MAVLink from radio"),
+    ("radio_mav_invalid", "bad MAVLink from radio"),
     ("rtcm_output", "RTK output written"), ("rtcm_output_drop", "RTK output dropped"),
 ]
 MODE_NAMES = PARAMS[0][5]

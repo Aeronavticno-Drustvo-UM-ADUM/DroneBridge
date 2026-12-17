@@ -7,6 +7,8 @@ Needs:  pip install PySide6 pyserial
 
 Connect the unit's own USB port. The log works on every unit with a USB console. Diagnostics, settings (including
 text settings such as the SSID) and reboot use the unit's management console, so the unit needs mgmt_mode 1 (USB).
+The MAVLink tab listens to a second port that carries MAVLink (the ground unit's USB port, e.g. monitor-c3, or a
+USB-TTL adapter on a UART) and shows every message type with its sender, rate and content. It only listens.
 All serial work is done by dbconsole.py; this file is only the window.
 """
 from __future__ import annotations
@@ -384,6 +386,62 @@ class DiagnosticsTab(QtWidgets.QWidget if QtWidgets else object):
         self.previous, self.previous_time = reply, now
 
 
+class MavlinkTab(QtWidgets.QWidget if QtWidgets else object):
+    """Every MAVLink message type on the MAVLink port: sender, rate, bytes and the latest content. Listen only."""
+
+    def __init__(self, window: "MainWindow"):
+        """Build the tab."""
+        super().__init__()
+        self.window = window
+        self.header = QtWidgets.QLabel("Connect a MAVLink port above (ground unit USB, e.g. monitor-c3, or a USB-TTL "
+                                       "adapter on a UART). This tab only listens and sends nothing.")
+        self.header.setWordWrap(True)
+        self.pause = QtWidgets.QCheckBox("Pause")
+        self.messages = table(["Message", "System/comp", "Per s", "B/s", "Count", "Last", "Content"])
+        self.messages.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        self.messages.horizontalHeader().setSectionResizeMode(6, QtWidgets.QHeaderView.Stretch)
+        self.texts = QtWidgets.QPlainTextEdit()
+        self.texts.setReadOnly(True)
+        self.texts.setFont(fixed_font())
+        self.texts.setMaximumHeight(110)
+        self.texts.setPlaceholderText("STATUSTEXT messages appear here.")
+        top = QtWidgets.QHBoxLayout()
+        top.addWidget(self.header, 1)
+        top.addWidget(self.pause)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.addLayout(top)
+        layout.addWidget(self.messages, 1)
+        layout.addWidget(self.texts)
+
+    def refresh(self) -> None:
+        """Show the link's current message table (rates over the last seconds)."""
+        link = self.window.session.uart
+        if link is None or self.pause.isChecked():
+            return
+        snap = link.snapshot()
+        errors = snap["crc_errors"]
+        self.header.setText(f"{snap['port']}   {snap['byte_rate']} B/s in   {len(snap['rows'])} message types   "
+                            f"CRC errors {errors}   noise bytes {snap['noise_bytes']}   listening only")
+        self.header.setStyleSheet(f"color: {RED}" if errors else "")
+        rows = snap["rows"]
+        self.messages.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            stale = r["ago"] > 5
+            color = "gray" if stale else ("#3b7dd8" if r["dronebridge"] else None)
+            name = r["name"] + ("  (DroneBridge)" if r["dronebridge"] else "")
+            self.messages.setItem(i, 0, cell(name, color=color, bold=r["name"] == "ADUM_GPS_PVT"))
+            self.messages.setItem(i, 1, cell(f"{r['sysid']}/{r['compid']}", color=color))
+            self.messages.setItem(i, 2, cell(f"{r['rate']:.1f}", right=True, color=color))
+            self.messages.setItem(i, 3, cell(r["byte_rate"], right=True, color=color))
+            self.messages.setItem(i, 4, cell(r["count"], right=True, color=color))
+            self.messages.setItem(i, 5, cell(f"{r['ago']:.1f} s", right=True, color=color))
+            self.messages.setItem(i, 6, cell(r["summary"], color=color))
+        texts = "\n".join(snap["texts"][-50:])
+        if texts != self.texts.toPlainText():
+            self.texts.setPlainText(texts)
+            self.texts.verticalScrollBar().setValue(self.texts.verticalScrollBar().maximum())
+
+
 class LogTab(QtWidgets.QWidget if QtWidgets else object):
     """The unit's text log from its USB port."""
 
@@ -721,18 +779,25 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
         self.worker = Async()
         self.usb_box = ConnectionBox(self, "usb", "Unit", "The ESP32's own USB port. Diagnostics, settings and "
                                      "reboot need mgmt_mode 1 (management console on USB).")
+        self.uart_box = ConnectionBox(self, "uart", "MAVLink (listen only)",
+                                      "A port that carries MAVLink: the ground unit's USB port (monitor-c3; baud does "
+                                      "not matter on USB) or a USB-TTL adapter on a UART (its baud). Nothing is sent.")
+        self.uart_box.port.setMinimumWidth(200)
         rescan = QtWidgets.QPushButton("Rescan ports")
         rescan.clicked.connect(self.rescan)
         self.unit = QtWidgets.QLabel("")
         boxes = QtWidgets.QHBoxLayout()
         boxes.addWidget(self.usb_box, 1)
+        boxes.addWidget(self.uart_box, 1)
         boxes.addWidget(rescan)
         self.tabs = QtWidgets.QTabWidget()
         self.diagnostics = DiagnosticsTab(self)
         self.settings = SettingsTab(self)
         self.log = LogTab(self)
         self.flash = FlashTab(self)
+        self.mavlink = MavlinkTab(self)
         self.tabs.addTab(self.diagnostics, "Diagnostics")
+        self.tabs.addTab(self.mavlink, "MAVLink")
         self.tabs.addTab(self.settings, "Settings")
         self.tabs.addTab(self.log, "Log")
         self.tabs.addTab(self.flash, "Flash && boards")
@@ -759,6 +824,7 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
             self.error(describe_error(exc))
             return
         self.usb_box.set_ports(ports)
+        self.uart_box.set_ports(ports)
         self.flash.set_ports(ports)
         esp = [p["device"] for p in ports if p.get("vid") == 0x303A]      # Espressif USB Serial/JTAG
         if self.session.usb is None and esp and not self.usb_box.port.currentText():
@@ -766,6 +832,8 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
 
     def connections_changed(self) -> None:
         """After connecting, ask the unit who it is and show its settings and counters."""
+        if self.session.uart is not None and self.session.usb is None:
+            self.tabs.setCurrentWidget(self.mavlink)
         if self.session.usb is None:
             self.unit.setText("")
             return
@@ -789,8 +857,11 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
     def tick_slow(self) -> None:
         """Connection label and diagnostics."""
         self.usb_box.refresh()
+        self.uart_box.refresh()
         if self.tabs.currentWidget() is self.diagnostics:
             self.diagnostics.poll()
+        elif self.tabs.currentWidget() is self.mavlink:
+            self.mavlink.refresh()
 
     def status(self, text: str) -> None:
         """Message in the status bar."""
@@ -802,8 +873,9 @@ class MainWindow(QtWidgets.QMainWindow if QtWidgets else object):
         QtWidgets.QMessageBox.warning(self, "DroneBridge Console", text)
 
     def closeEvent(self, event) -> None:
-        """Close the port when the window closes."""
+        """Close the ports when the window closes."""
         self.session.disconnect("usb")
+        self.session.disconnect("uart")
         super().closeEvent(event)
 
 

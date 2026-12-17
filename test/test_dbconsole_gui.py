@@ -154,6 +154,22 @@ class GuiSmokeTest(unittest.TestCase):
         self.spin(5, lambda: self.usb.saved)
         self.assertEqual(self.usb.saved[-1]["ssid"], "db-test", self.errors)
 
+    def test_mavlink_tab_listens(self):
+        """The MAVLink port shows every message type with sender and rate, and the window sends nothing."""
+        self.connect(self.window.uart_box, self.uart_slave)
+        self.assertIs(self.window.tabs.currentWidget(), self.window.mavlink)      # opened by itself
+        table = self.window.mavlink.messages
+
+        def names():
+            self.window.tick_slow()
+            return {table.item(r, 0).text() for r in range(table.rowCount())}
+        self.spin(5, lambda: {"HEARTBEAT", "ADUM_GPS_PVT"} <= names())
+        self.assertTrue({"HEARTBEAT", "ADUM_GPS_PVT"} <= names(), names())
+        row = [r for r in range(table.rowCount()) if table.item(r, 0).text() == "ADUM_GPS_PVT"][0]
+        self.assertEqual(table.item(row, 1).text(), "11/1")
+        self.assertIn("listening only", self.window.mavlink.header.text())
+        self.assertFalse(self.window.session.uart.claimed)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,7 @@ acceptance checks.
 
 ```sh
 python tools/dbctl.py --help
-python tools/dbctl.py validate profiles/base-c3-xiao-wroom.json
+python tools/dbctl.py validate profiles/base-rtk-c3.json
 python -m unittest discover -s test -p test_profile_tool.py -v
 ```
 
@@ -114,7 +114,8 @@ Mission tab: waypoints for INAV NAV WP, sent with the standard MAVLink mission p
 Watch only: untick "Heartbeat (robot control)" to stop the GCS heartbeat and all commands, e.g. to watch the GPS
 with the ESP32 ground unit (`/dev/cu.usbserial-594E0022891`, 460800). The robot has no RC receiver, so its RC link
 is that heartbeat: without it the robot cannot arm, and an armed robot disarms (failsafe) after about 2 s.
-`--sysid N` picks the robot (default 1); other vehicles on the same radio are ignored.
+`--sysid N` picks the robot (default 2, the robot INAV's `mavlink_sysid`; the plane INAV is 11); other vehicles on
+the same radio are ignored. `rtk_dashboard.py` and `robot_link.py` use the same default.
 
 Channel numbers and values are in `robot_gui.json`, in INAV's Receiver tab order (1 Roll, 2 Pitch, 3 Yaw,
 4 Throttle, 5 = AUX1). Check them against the robot's Modes tab and servo mixer before driving. "Throttle stop =
@@ -122,7 +123,7 @@ pilot's CH now" takes the stop value from the pilot's throttle while nothing is 
 
 # RTK dashboard
 
-`rtk_dashboard.py` runs in a terminal on the DroneBridge base's USB port (profile `gnd-c3-xiao-usb`, MAVLink on
+`rtk_dashboard.py` runs in a terminal on the DroneBridge base's USB port (profile `monitor-c3`, MAVLink on
 USB). It sends RTK corrections up as GPS_RTCM_DATA and shows what comes back: the base and robot heartbeats, the
 robot's arm state and battery, its GPS from ADUM_GPS_PVT (fix incl. RTK float/fixed, satellites, accuracy, rate,
 whether corrections are used, the last 60 s), the RTCM sent (frames, bytes/s, message types) and STATUSTEXT. It

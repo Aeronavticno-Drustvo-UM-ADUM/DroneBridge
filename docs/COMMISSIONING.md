@@ -17,12 +17,15 @@ base GNSS), leaving USB for management. The robot GND carries MAVLink on USB.
 
 | Profile | Target | Main data | Dedicated RTCM | Management |
 | --- | --- | --- | --- | --- |
-| `base-c3-xiao-wroom.json` | ESP32-C3 (XIAO) | UART1 TX5/RX4 (D3/D2), MAVLink, 230400 | UART0 RX20 (D7), 115200, raw RTCM3 input; TX21 unused | USB |
-| `gnd-c3-xiao-usb.json` | ESP32-C3 (XIAO) | USB MAVLink | None | OFF |
-| `air-c3-xiao-rtcm.json` | ESP32-C3 (XIAO) | UART1 TX10/RX9 (D10/D9), MAVLink, 230400 | UART0 TX20 (D7), 115200, raw RTCM3 output | USB |
+| `base-rtk-c3.json` | ESP32-C3 (XIAO) | UART1 TX5/RX4 (D3/D2), MAVLink, 230400 | UART0 RX20 (D7), 115200, raw RTCM3 input; TX21 unused | USB |
+| `monitor-c3.json` | ESP32-C3 (XIAO) | USB MAVLink | None | OFF |
+| `air-robot-c3.json` | ESP32-C3 (XIAO) | UART1 TX10/RX9 (D10/D9), MAVLink, 230400 | UART0 TX20 (D7), 115200, raw RTCM3 output | USB |
+| `air-evis.json` | ESP32-C3 (XIAO) | UART1 TX10/RX9 (D10/D9), MAVLink, 230400 | None | USB |
 
-The AIR profile enables `espnow_air2air=1` so rover AIR-originated MAVLink can
-reach the plane AIR receiver. Verify the expected source/destination IDs at the
+All profiles set `espnow_air2air=1`. It only takes effect on an AIR in MAVLink
+mode: that AIR then also accepts MAVLink from other AIRs and forwards it to its
+FC (e.g. rover PVT to the plane AIR). The receiving AIR needs it; the sending AIR
+does not. GND and monitor units ignore it. Verify the expected source/destination IDs at the
 flight controller; enabling reception is not proof of correct message routing.
 `monitor_rx_all=1` (monitor role only) observes GND-originated traffic while
 suppressing local control/RTCM execution; no shipped profile uses it.
@@ -30,9 +33,8 @@ suppressing local control/RTCM execution; no shipped profile uses it.
 All examples use channel 6, ESP-NOW v2, the same `link_group` and the same link
 secret environment reference. Keep these matched when cloning profiles for more
 devices. `link_group` is an operator label; the actual shared secret determines
-the encrypted group. `identity.rover_sysid=11` and `identity.plane_sysid=21`
-document the external devices and do not reconfigure their MAVLink system IDs.
-Configure those IDs on the rover/flight controller as appropriate.
+the encrypted group. Profiles do not set the flight controllers' MAVLink system
+IDs; configure those on each FC.
 
 The examples request `build.phy="lr250k"` and matching runtime
 `espnow_phy=1`. The firmware supports `0` for the SDK default, `1` for LR
@@ -57,7 +59,7 @@ IDF environment:
 
 ```powershell
 . C:\Espressif\tools\Microsoft.v5.4.4.PowerShell_profile.ps1
-python tools/dbctl.py validate profiles/base-c3-xiao-wroom.json
+python tools/dbctl.py validate profiles/base-rtk-c3.json
 ```
 
 On this Mac the installed environment uses Python 3.12. Put that environment
@@ -66,7 +68,7 @@ before a newer Homebrew Python when sourcing IDF:
 ```sh
 export PATH="$HOME/.espressif/python_env/idf5.4_py3.12_env/bin:/opt/homebrew/opt/python@3.12/libexec/bin:/opt/homebrew/bin:$PATH"
 source "$HOME/esp/v5.4.4/esp-idf/export.sh"
-python tools/dbctl.py validate profiles/air-c3-xiao-rtcm.json
+python tools/dbctl.py validate profiles/air-robot-c3.json
 ```
 
 No secret is included in the example profiles. Set `DB_FIELD_LINK_SECRET` to
@@ -104,9 +106,9 @@ firmware builds concurrently: the existing frontend build uses a shared
 `frontend/build` directory even when firmware build directories differ.
 
 ```sh
-python tools/dbctl.py validate profiles/air-c3-xiao-rtcm.json
-python tools/dbctl.py build profiles/air-c3-xiao-rtcm.json
-python tools/dbctl.py flash profiles/air-c3-xiao-rtcm.json --port AIR_PORT
+python tools/dbctl.py validate profiles/air-robot-c3.json
+python tools/dbctl.py build profiles/air-robot-c3.json
+python tools/dbctl.py flash profiles/air-robot-c3.json --port AIR_PORT
 ```
 
 Use the currently enumerated port, not a stale port from this example. Close
@@ -131,11 +133,11 @@ For a device running management-capable firmware, read its state first, then
 stage, save, verify non-secret readback and reboot:
 
 ```sh
-python tools/dbctl.py status profiles/air-c3-xiao-rtcm.json --port AIR_PORT
-python tools/dbctl.py readback profiles/air-c3-xiao-rtcm.json --port AIR_PORT
-python tools/dbctl.py config profiles/air-c3-xiao-rtcm.json --port AIR_PORT --reboot
-python tools/dbctl.py readback profiles/air-c3-xiao-rtcm.json --port AIR_PORT
-python tools/dbctl.py status profiles/air-c3-xiao-rtcm.json --port AIR_PORT
+python tools/dbctl.py status profiles/air-robot-c3.json --port AIR_PORT
+python tools/dbctl.py readback profiles/air-robot-c3.json --port AIR_PORT
+python tools/dbctl.py config profiles/air-robot-c3.json --port AIR_PORT --reboot
+python tools/dbctl.py readback profiles/air-robot-c3.json --port AIR_PORT
+python tools/dbctl.py status profiles/air-robot-c3.json --port AIR_PORT
 ```
 
 `config_set` stages a complete candidate configuration. `config_save` validates
@@ -160,9 +162,9 @@ namespaces**, after preserving its full backup. It removes any other saved NVS
 state, including Wi-Fi/BT or application keys not included in the profile.
 
 ```sh
-python tools/dbctl.py prepare profiles/base-c3-xiao-wroom.json
-python tools/dbctl.py build profiles/base-c3-xiao-wroom.json
-python tools/dbctl.py flash profiles/base-c3-xiao-wroom.json --port BASE_PORT --factory-provision-nvs
+python tools/dbctl.py prepare profiles/base-rtk-c3.json
+python tools/dbctl.py build profiles/base-rtk-c3.json
+python tools/dbctl.py flash profiles/base-rtk-c3.json --port BASE_PORT --factory-provision-nvs
 ```
 
 `prepare` uses the official IDF 5.4.4 NVS generator to produce `nvs.csv` and a
@@ -172,7 +174,7 @@ one key in existing NVS. The factory flag still performs the full backup and
 partition checks before writing. Delete unneeded generated secret artifacts
 according to the operator's local data handling policy.
 
-The USB ground unit `profiles/gnd-c3-xiao-usb.json` carries MAVLink on its USB
+The USB ground unit `profiles/monitor-c3.json` carries MAVLink on its USB
 port, so it deliberately has management OFF. Do not expect a DBCTL response on
 its USB data port.
 
@@ -226,8 +228,8 @@ its USB data port.
 Capture periodic diagnostic snapshots through management independently of data:
 
 ```sh
-python tools/dbctl.py trace profiles/air-c3-xiao-rtcm.json --port AIR_PORT --duration 60 --interval 1 > air-trace.jsonl
-python tools/dbctl.py trace profiles/base-c3-xiao-wroom.json --port BASE_PORT --duration 60 --interval 1 > base-trace.jsonl
+python tools/dbctl.py trace profiles/air-robot-c3.json --port AIR_PORT --duration 60 --interval 1 > air-trace.jsonl
+python tools/dbctl.py trace profiles/base-rtk-c3.json --port BASE_PORT --duration 60 --interval 1 > base-trace.jsonl
 ```
 
 Each sample contains a host timestamp and a redacted status snapshot. The final

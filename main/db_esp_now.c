@@ -617,6 +617,30 @@ bool db_espnow_schedule_internal_telemetry_packet() {
 }
 
 /**
+ * GND only: queues one internal telemetry frame when its period has passed (DB_ESPNOW_INTERNAL_TELEMETRY_PERIOD_US).
+ *
+ * Time based, so the rate stays fixed however much data the GND forwards. Before, a frame followed almost every
+ * completed send: ~45 frames/s of 249 bytes (about a third of the LR airtime) while forwarding 20 Hz MAVLink, and none
+ * at all while the GND had nothing else to send, so the AIRs kept a stale remote RSSI exactly when the link was quiet
+ * or bad. Now it is sent on its timer whatever the link quality and whatever else is sent (broadcast, no ACK, so a bad
+ * link never holds it back), also before any AIR is known. A full send queue is retried after
+ * DB_ESPNOW_INTERNAL_TELEMETRY_RETRY_US instead of on every loop pass. Called only by the ESP-NOW task, which also
+ * owns the peer list, so reading it here needs no lock.
+ *
+ * @param next_due_us In/out: esp_timer time at which the next frame is due; 0 means at once.
+ */
+static void db_espnow_schedule_internal_telemetry_if_due(int64_t *next_due_us) {
+    const int64_t now_us = esp_timer_get_time();
+    if (now_us < *next_due_us) return;
+    if (db_esp_now_clients_list == NULL) {      // ESP-NOW init failed: nothing to send from
+        *next_due_us = now_us + DB_ESPNOW_INTERNAL_TELEMETRY_PERIOD_US;
+        return;
+    }
+    *next_due_us = now_us + (db_espnow_schedule_internal_telemetry_packet() ? DB_ESPNOW_INTERNAL_TELEMETRY_PERIOD_US
+                                                                            : DB_ESPNOW_INTERNAL_TELEMETRY_RETRY_US);
+}
+
+/**
  *  Task that handles all ESP-NOW related data processing. Reads ESP-NOW Callback-Queue, Reads ESP-NOW send queue and
  *  writes to UART-WRITE Queue.
  */
@@ -631,14 +655,14 @@ _Noreturn void process_espnow_data() {
     db_espnow_event_t evt;
     // indicator that the last ESP-NOW send callback returned -> we can send the next packet
     bool ready_to_send = true; // initially true
-    bool send_internal_telemetry_frame = false;    // flag that indicates a new internal telemetry frame shall be sent
+    int64_t next_internal_telemetry_us = 0;     // GND: when the next internal telemetry frame is due
     int delay_timer_cnt = 0;
     while(1) {
         if (atomic_exchange(&s_send_complete, false)) {
             ready_to_send = true;
-            if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND && send_internal_telemetry_frame) {
-                send_internal_telemetry_frame = !db_espnow_schedule_internal_telemetry_packet();
-            }
+        }
+        if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND) {
+            db_espnow_schedule_internal_telemetry_if_due(&next_internal_telemetry_us);
         }
         db_espnow_log_stats();
         if (db_espnow_send_recv_callback_queue == NULL) ESP_LOGE(TAG, "db_espnow_send_recv_callback_queue is NULL!");
@@ -668,7 +692,6 @@ _Noreturn void process_espnow_data() {
             /* all actions are non-blocking so allow some delay so that the IDLE task of FreeRTOS and the watchdog can run
             read: https://esp32developer.com/programming-in-c-c/tasks/tasks-vs-co-routines for reference */
             vTaskDelay(10 / portTICK_PERIOD_MS);
-            send_internal_telemetry_frame = true;   // use this timer trigger to schedule a new internal telemetry frame
             delay_timer_cnt = 0;
         } else {
             delay_timer_cnt++;

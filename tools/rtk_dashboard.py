@@ -170,7 +170,8 @@ def render(state: dict, rtcm: dict | None, port: str, now_text: str) -> str:
     else:
         corrections = gps.get("flags") is not None and bool(gps["flags"] & 2)
         lines.append(f"  fix {gps.get('fix_name', '-'):<10}  sats {_fmt(gps.get('sats'))}   pDOP {_fmt(gps.get('pdop'), '.2f')}"
-                     f"   corrections used {'yes' if corrections else 'no'}   source {gps.get('source')}")
+                     f"   corrections used {'yes' if corrections else 'no'}"
+                     f"   age {_fmt(gps.get('corr_age_s'), '.1f', ' s')}   source {gps.get('source')}")
         lines.append(f"  accuracy h {_fmt(gps.get('h_acc_cm'), '.1f', ' cm')}   v {_fmt(gps.get('v_acc_cm'), '.1f', ' cm')}"
                      f"   speed {_fmt(gps.get('s_acc_cms'), '.1f', ' cm/s')}")
         lines.append(f"  position {_fmt(gps.get('lat'), '.7f')} {_fmt(gps.get('lon'), '.7f')}   "
@@ -207,7 +208,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="RTK link dashboard on the DroneBridge base's USB port.")
     parser.add_argument("port", help="serial port of the base (e.g. /dev/cu.usbmodem113101)")
     parser.add_argument("--baud", type=int, default=115200, help="baud (ignored by USB/JTAG ports)")
-    parser.add_argument("--sysid", type=int, help="robot MAVLink system id (default: first vehicle heard)")
+    parser.add_argument("--sysid", type=int, default=robot_link.ROBOT_SYSID,
+                        help=f"robot MAVLink system id (default {robot_link.ROBOT_SYSID}; other vehicles are ignored)")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--file", help="replay this raw RTCM3 file (looped)")
     source.add_argument("--base", help="serial port of a base receiver that outputs RTCM3")

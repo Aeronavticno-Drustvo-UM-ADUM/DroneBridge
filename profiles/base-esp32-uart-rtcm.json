@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "name": "base-esp32-uart-rtcm",
+  "target": "esp32",
+  "role": "base",
+  "link_group": "field-link-1",
+  "build": {
+    "board": "generic",
+    "data": "uart",
+    "console": "uart",
+    "rtcm_uart": false,
+    "phy": "lr250k"
+  },
+  "runtime": {
+    "wifi_hostname": "db-base",
+    "esp32_mode": 5,
+    "wifi_chan": 6,
+    "wifi_en_gn": 0,
+    "espnow_v2": 1,
+    "espnow_air2air": 1,
+    "baud": 115200,
+    "gpio_tx": 27,
+    "gpio_rx": 26,
+    "gpio_rts": 0,
+    "gpio_cts": 0,
+    "proto": 6,
+    "trans_pack_size": 576,
+    "serial_timeout": 20,
+    "rtcm_en": 0,
+    "mgmt_mode": 2,
+    "mgmt_uart": 0,
+    "mgmt_gpio_tx": 1,
+    "mgmt_gpio_rx": 3,
+    "mgmt_baud": 115200,
+    "espnow_phy": 1,
+    "monitor_rx_all": 0
+  },
+  "secrets": {
+    "espnow_secret": {
+      "env": "DB_FIELD_LINK_SECRET"
+    },
+    "wifi_pass": {
+      "env": "DB_DEVICE_ADMIN_PASSWORD"
+    }
+  },
+  "notes": "Classic ESP32 (WROOM-32) GNSS base: raw RTCM3 from the base F9P TX2 -> GPIO26 (UART1 RX, 115200, protocol 6). GPIO27 is UART1 TX, unused: leave it unconnected. Management (mgmt_mode 2) shares UART0 with the log on GPIO1/3, i.e. the board's USB-UART bridge, at 115200. Opening that port can reset the board (DTR/RTS)."
+}

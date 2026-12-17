@@ -49,7 +49,7 @@ class ProfileTests(unittest.TestCase):
 
     def setUp(self):
         """Load a fresh, secret-free AIR profile for each test."""
-        self.source = dbctl.ROOT / "profiles/air-c3-xiao-rtcm.json"
+        self.source = dbctl.ROOT / "profiles/air-robot-c3.json"
         self.profile = dbctl.read_profile(self.source)
 
     def invalid(self, profile, message):
@@ -172,7 +172,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_c3_pin_limit(self):
         """A C6-valid GPIO must still fail on a selected C3 target."""
-        profile = dbctl.read_profile(dbctl.ROOT / "profiles/base-c3-xiao-wroom.json")
+        profile = dbctl.read_profile(dbctl.ROOT / "profiles/base-rtk-c3.json")
         profile["runtime"]["gpio_rx"] = 22
         self.invalid(profile, "reserved GPIO on esp32c3")
 
@@ -185,7 +185,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_management_pin_conflict(self):
         """A separate management UART still needs pins separate from RTCM output."""
-        profile = dbctl.read_profile(dbctl.ROOT / "profiles/gnd-c3-xiao-usb.json")
+        profile = dbctl.read_profile(dbctl.ROOT / "profiles/monitor-c3.json")
         profile["runtime"].update(mgmt_mode=2, mgmt_uart=0, mgmt_gpio_rx=21, mgmt_gpio_tx=21, mgmt_baud=115200)
         # UART0 also carries the console in this profile, so the shared-console pin rule rejects it first.
         self.invalid(profile, "GPIO conflicts|must match console pins")
@@ -197,7 +197,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_management_off_no_port_access(self):
         """USB data profiles never receive accidental management writes."""
-        profile = dbctl.read_profile(dbctl.ROOT / "profiles/gnd-c3-xiao-usb.json")
+        profile = dbctl.read_profile(dbctl.ROOT / "profiles/monitor-c3.json")
         with mock.patch.object(dbctl, "open_serial") as port:
             with self.assertRaisesRegex(dbctl.ToolError, "Management is OFF"):
                 dbctl.manage(profile, self.source, "fake", 115200, "config", False)
@@ -274,7 +274,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_config_roundtrip(self):
         """Config writes, commits, verifies nonsecret readback and then reboots."""
-        source = dbctl.ROOT / "profiles/air-c3-xiao-rtcm.json"
+        source = dbctl.ROOT / "profiles/air-robot-c3.json"
         profile = dbctl.read_profile(source)
         replies = [{"target": "esp32c3"}, {}, {}, {"config": profile["runtime"]}, {}]
         chunks = [b"DBCTL " + json.dumps(dict(reply, id=index, ok=True)).encode() + b"\n" for index, reply in enumerate(replies, 1)]
@@ -288,7 +288,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_wrong_chip_before_write(self):
         """A management target mismatch stops before configuration is sent."""
-        source = dbctl.ROOT / "profiles/air-c3-xiao-rtcm.json"
+        source = dbctl.ROOT / "profiles/air-robot-c3.json"
         profile = dbctl.read_profile(source)
         port = FakePort([b'DBCTL {"id":1,"ok":true,"target":"esp32c6"}\n'])
         with mock.patch.object(dbctl, "open_serial", return_value=port):
@@ -311,7 +311,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_config_readback_mismatch(self):
         """A failed saved-value comparison prevents the requested reboot."""
-        source = dbctl.ROOT / "profiles/air-c3-xiao-rtcm.json"
+        source = dbctl.ROOT / "profiles/air-robot-c3.json"
         profile = dbctl.read_profile(source)
         replies = [{"target": "esp32c3"}, {}, {}, {"config": {}}]
         port = FakePort([b"DBCTL " + json.dumps(dict(reply, id=index, ok=True)).encode() + b"\n" for index, reply in enumerate(replies, 1)])
@@ -377,7 +377,7 @@ class FlashSafetyTests(unittest.TestCase):
         (self.firmware / "bootloader.bin").write_bytes(b"bootloader-image")
         (self.firmware / "firmware.bin").write_bytes(b"firmware-image")
         self.files = {"0x0": "bootloader.bin", "0x8000": "partition_table/partition-table.bin", "0x10000": "firmware.bin"}
-        self.source = dbctl.ROOT / "profiles/air-c3-xiao-rtcm.json"
+        self.source = dbctl.ROOT / "profiles/air-robot-c3.json"
         self.profile = dbctl.read_profile(self.source)
         self.commands = []
         self.chip = "Chip is ESP32-C3 (QFN32)"

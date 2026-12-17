@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "name": "air-c3-xiao-rtcm",
+  "name": "air-robot-c3",
   "target": "esp32c3",
   "role": "air",
   "link_group": "field-link-1",
@@ -41,10 +41,6 @@
     "wifi_pass": {
       "env": "DB_DEVICE_ADMIN_PASSWORD"
     }
-  },
-  "identity": {
-    "rover_sysid": 11,
-    "plane_sysid": 21
   },
   "notes": "Seeed XIAO ESP32-C3 as the robot AIR (INAV EVIS_FC). MAVLink UART1 230400 to INAV UART2 (serial 1 256 ... 230400): D9/GPIO9 RX <- FC UART2 TX (PA2), D10/GPIO10 TX -> FC UART2 RX (PA3), verified with live MAVLink 2026-12-04. RTCM UART0 TX D7/GPIO20 -> F9P UART1 RX at 115200; D6/GPIO21 is F9P UART1 TX (measured, unused by this firmware). GPIO9 is also the XIAO BOOT button: the firmware disables the button functions when GPIO9 is a serial pin. Built from 6b807de (before gnss_cfg). USB console for management."
 }
