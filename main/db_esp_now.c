@@ -42,6 +42,10 @@
 
 #define TAG "DB_ESPNOW"
 
+// A normal "send done" callback comes back in about 1-5 ms. If none came after this long,
+// we stop waiting for it so one lost callback can not stop the radio forever.
+#define DB_ESPNOW_SEND_CALLBACK_TIMEOUT_US (50 * 1000)
+
 static const uint8_t BROADCAST_MAC[ESP_NOW_ETH_ALEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 static QueueHandle_t db_espnow_send_recv_callback_queue;    // Queue that contains ESP-NOW callback results
 QueueHandle_t db_espnow_send_queue;    // Queue that contains data to be sent via ESP-NOW (filled by control task)
@@ -655,11 +659,20 @@ _Noreturn void process_espnow_data() {
     db_espnow_event_t evt;
     // indicator that the last ESP-NOW send callback returned -> we can send the next packet
     bool ready_to_send = true; // initially true
+    int64_t send_started_us = 0;   // when the packet we are waiting on was handed to ESP-NOW
     int64_t next_internal_telemetry_us = 0;     // GND: when the next internal telemetry frame is due
     int delay_timer_cnt = 0;
     while(1) {
         if (atomic_exchange(&s_send_complete, false)) {
             ready_to_send = true;
+        }
+        // Safety net: if the "send done" callback never comes, do not wait forever.
+        if (!ready_to_send) {
+            const int64_t waited_us = esp_timer_get_time() - send_started_us;
+            if (waited_us > DB_ESPNOW_SEND_CALLBACK_TIMEOUT_US) {
+                db_diag_record(DB_DIAG_RADIO_CALLBACK_TIMEOUT, 0);
+                ready_to_send = true;
+            }
         }
         if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND) {
             db_espnow_schedule_internal_telemetry_if_due(&next_internal_telemetry_us);
@@ -684,6 +697,9 @@ _Noreturn void process_espnow_data() {
         if (ready_to_send) {
             // send the next packet if available and set ready_to_send accordingly
             ready_to_send = !db_read_uart_queue_and_send();
+            if (!ready_to_send) {
+                send_started_us = esp_timer_get_time();
+            }
         } else {
             // do nothing - we are not ready for sending another packet
         }
