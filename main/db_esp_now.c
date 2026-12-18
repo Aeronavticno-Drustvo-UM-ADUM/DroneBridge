@@ -720,5 +720,11 @@ _Noreturn void process_espnow_data() {
  * Start task that handles ESP-NOW data
  */
 void db_start_espnow_module() {
-    xTaskCreate(&process_espnow_data, "db_espnow", 40960, NULL, 5, NULL);
+    const BaseType_t created = xTaskCreate(&process_espnow_data, "db_espnow", 40960, NULL, 5, NULL);
+    if (created != pdPASS) {
+        // Without this task the radio never sends or receives. Say so loudly and in the status counters;
+        // the management console keeps running so the failure can be read over USB.
+        ESP_LOGE(TAG, "Radio task NOT started: not enough memory for its stack");
+        db_diag_record(DB_DIAG_TASK_START_FAIL, 0);
+    }
 }

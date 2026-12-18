@@ -924,10 +924,11 @@ _Noreturn void control_module_ble() {
  * MAVLink is passed through (fully transparent). Can be used with any protocol.
  */
 void db_start_control_module() {
+    BaseType_t created = pdPASS;   // stays pdPASS when no task is started (Bluetooth not built in)
     switch (DB_PARAM_RADIO_MODE) {
         case DB_WIFI_MODE_ESPNOW_GND:
         case DB_WIFI_MODE_ESPNOW_AIR:
-            xTaskCreate(&control_module_esp_now, /**< Task function for ESP-NOW communication */
+            created = xTaskCreate(&control_module_esp_now, /**< Task function for ESP-NOW communication */
                         "control_espnow",           /**< Task name (for debugging) */
                         40960,                  /**< Stack size (in bytes) */
                         NULL,                   /**< Task parameters (unused) */
@@ -938,7 +939,7 @@ void db_start_control_module() {
 
         case DB_BLUETOOTH_MODE:
 #ifdef CONFIG_BT_ENABLED
-            xTaskCreate(&control_module_ble,   /**< Task function for Bluetooth BLE communication */
+            created = xTaskCreate(&control_module_ble,   /**< Task function for Bluetooth BLE communication */
                         "control_bluetooth",      /**< Task name (for debugging) */
                         40960,                /**< Stack size (in bytes) */
                         NULL,                 /**< Task parameters (unused) */
@@ -951,7 +952,7 @@ void db_start_control_module() {
             break;
 
         default:
-            xTaskCreate(&control_module_udp_tcp,  /**< Task function for UDP/TCP communication */
+            created = xTaskCreate(&control_module_udp_tcp,  /**< Task function for UDP/TCP communication */
                         "control_wifi",              /**< Task name (for debugging) */
                         46080,                   /**< Stack size (in bytes) */
                         NULL,                    /**< Task parameters (unused) */
@@ -959,5 +960,11 @@ void db_start_control_module() {
                         NULL                    /**< Task handle (unused) */
             );
             break;
+    }
+    if (created != pdPASS) {
+        // Without this task the serial port is never read or written. Say so loudly and in the status counters;
+        // the management console keeps running so the failure can be read over USB.
+        ESP_LOGE(TAG, "Control task NOT started: not enough memory for its stack");
+        db_diag_record(DB_DIAG_TASK_START_FAIL, 0);
     }
 }
