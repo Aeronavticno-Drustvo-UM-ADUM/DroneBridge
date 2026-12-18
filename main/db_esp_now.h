@@ -124,6 +124,10 @@ typedef struct {
 } __attribute__((__packed__)) db_esp_now_packet_t;  // total size must be <=250bytes (ESP-NOW requirement)
 
 void db_start_espnow_module();
+/** Most packets ever waiting in the radio send queue since boot (queue size: DB_ESPNOW_SEND_QUEUE_SIZE). */
+unsigned db_espnow_send_queue_peak(void);
+/** Most received packets ever waiting to be written to the serial port since boot (queue size: ESPNOW_QUEUE_SIZE). */
+unsigned db_espnow_uart_write_queue_peak(void);
 
 /** Return the boot-selected transport mode; parameter changes take effect after reboot. */
 bool db_espnow_v2_enabled(void);

@@ -306,9 +306,10 @@ void db_parse_mavlink_from_radio(int *tcp_clients, udp_conn_list_t *udp_conns, u
             db_diag_record(result.res == FASTMAVLINK_PARSE_RESULT_OK ? DB_DIAG_RADIO_MAV_VALID :
                 result.res == FASTMAVLINK_PARSE_RESULT_MSGID_UNKNOWN ? DB_DIAG_RADIO_MAV_UNKNOWN : DB_DIAG_RADIO_MAV_INVALID, result.frame_len);
             if (result.msgid == 13000) {
-                db_diag_record(DB_DIAG_PVT_SEEN, result.frame_len);
+                // PVT that came over the radio. PVT from our own serial port is counted as pvt_13000_*.
+                db_diag_record(DB_DIAG_RADIO_PVT_SEEN, result.frame_len);
                 if (result.res == FASTMAVLINK_PARSE_RESULT_OK || db_pvt_frame_valid(parser->frame_buf, result.frame_len))
-                    db_diag_record(DB_DIAG_PVT_VALID, result.frame_len);
+                    db_diag_record(DB_DIAG_RADIO_PVT_VALID, result.frame_len);
             }
             if (result.msgid == FASTMAVLINK_MSG_ID_GPS_RTCM_DATA && db_rtcm_uart_is_active()) {
                 // RTK corrections go to the GNSS receiver on the RTK GPS output UART and never to the flight

@@ -73,6 +73,8 @@ static uint32_t s_rtcm_submitted, s_rtcm_received;
 static uint32_t s_peer_sequence[DB_ESPNOW_MAX_BROADCAST_PEERS];
 static bool s_peer_seen[DB_ESPNOW_MAX_BROADCAST_PEERS];
 static uint16_t s_tx_max, s_rx_max;
+// Most packets ever waiting in each queue since boot. If a peak reaches the queue size, packets were dropped there.
+static atomic_uint s_send_queue_peak, s_uart_write_queue_peak;
 static int64_t s_stats_us;
 mbedtls_gcm_context aes;
 
@@ -644,6 +646,21 @@ static void db_espnow_schedule_internal_telemetry_if_due(int64_t *next_due_us) {
                                                                             : DB_ESPNOW_INTERNAL_TELEMETRY_RETRY_US);
 }
 
+/** Remember the most packets ever waiting in the send queue and in the queue to the serial port. */
+static void db_espnow_remember_queue_peaks(void) {
+    if (db_espnow_send_queue != NULL) {
+        const unsigned waiting = (unsigned) uxQueueMessagesWaiting(db_espnow_send_queue);
+        if (waiting > atomic_load(&s_send_queue_peak)) atomic_store(&s_send_queue_peak, waiting);
+    }
+    if (db_uart_write_queue != NULL) {
+        const unsigned waiting = (unsigned) uxQueueMessagesWaiting(db_uart_write_queue);
+        if (waiting > atomic_load(&s_uart_write_queue_peak)) atomic_store(&s_uart_write_queue_peak, waiting);
+    }
+}
+
+unsigned db_espnow_send_queue_peak(void) { return atomic_load(&s_send_queue_peak); }
+unsigned db_espnow_uart_write_queue_peak(void) { return atomic_load(&s_uart_write_queue_peak); }
+
 /**
  *  Task that handles all ESP-NOW related data processing. Reads ESP-NOW Callback-Queue, Reads ESP-NOW send queue and
  *  writes to UART-WRITE Queue.
@@ -678,6 +695,7 @@ _Noreturn void process_espnow_data() {
             db_espnow_schedule_internal_telemetry_if_due(&next_internal_telemetry_us);
         }
         db_espnow_log_stats();
+        db_espnow_remember_queue_peaks();
         if (db_espnow_send_recv_callback_queue == NULL) ESP_LOGE(TAG, "db_espnow_send_recv_callback_queue is NULL!");
         if(db_espnow_send_recv_callback_queue != NULL && xQueueReceive(db_espnow_send_recv_callback_queue, &evt, 0) == pdTRUE) {
             switch (evt.id) {

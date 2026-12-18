@@ -9,6 +9,7 @@
 #include <esp_log.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <esp_heap_caps.h>
 #include <esp_private/esp_gpio_reserve.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -233,6 +234,38 @@ static esp_err_t db_config_save(void) {
 }
 
 /** Emit a single tagged response using the management worker's exclusively owned port. */
+/** Plain name for why the chip last started, so a crash or brown-out shows up in status. */
+static const char *db_reset_reason_name(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_POWERON:   return "power_on";
+        case ESP_RST_EXT:       return "external_pin";
+        case ESP_RST_SW:        return "software_restart";
+        case ESP_RST_PANIC:     return "crash";
+        case ESP_RST_INT_WDT:   return "watchdog_interrupt";
+        case ESP_RST_TASK_WDT:  return "watchdog_task";
+        case ESP_RST_WDT:       return "watchdog_other";
+        case ESP_RST_DEEPSLEEP: return "deep_sleep";
+        case ESP_RST_BROWNOUT:  return "brownout";
+        case ESP_RST_SDIO:      return "sdio";
+        case ESP_RST_USB:       return "usb";
+        case ESP_RST_JTAG:      return "jtag";
+        default:                return "unknown";
+    }
+}
+
+/**
+ * Add how many bytes of a task's stack were never used since boot. Close to 0 means the task almost overflowed;
+ * a big number means its stack could be made smaller to free memory. -1 = the task is not running.
+ */
+static void db_add_task_stack_free(cJSON *reply, const char *json_name, const char *task_name) {
+    TaskHandle_t task = xTaskGetHandle(task_name);
+    if (task == NULL) {
+        cJSON_AddNumberToObject(reply, json_name, -1);
+        return;
+    }
+    cJSON_AddNumberToObject(reply, json_name, uxTaskGetStackHighWaterMark(task));   // in bytes on ESP-IDF
+}
+
 static void db_management_reply(cJSON *reply) {
     char *json = cJSON_PrintUnformatted(reply);
     if (!json) return;
@@ -291,6 +324,15 @@ static void db_management_command(char *line) {
     } else if (strcmp(cmd->valuestring, "status") == 0) {
         cJSON_AddNumberToObject(reply, "uptime_ms", esp_timer_get_time() / 1000);
         cJSON_AddNumberToObject(reply, "free_heap", esp_get_free_heap_size());
+        cJSON_AddNumberToObject(reply, "min_free_heap", esp_get_minimum_free_heap_size());   // lowest since boot
+        cJSON_AddNumberToObject(reply, "largest_free_block", heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        cJSON_AddStringToObject(reply, "reset_reason", db_reset_reason_name(esp_reset_reason()));
+        db_add_task_stack_free(reply, "stack_free_radio", "db_espnow");
+        db_add_task_stack_free(reply, "stack_free_control", "control_espnow");
+        cJSON_AddNumberToObject(reply, "send_queue_peak", db_espnow_send_queue_peak());
+        cJSON_AddNumberToObject(reply, "send_queue_size", DB_ESPNOW_SEND_QUEUE_SIZE);
+        cJSON_AddNumberToObject(reply, "rx_queue_peak", db_espnow_uart_write_queue_peak());
+        cJSON_AddNumberToObject(reply, "rx_queue_size", ESPNOW_QUEUE_SIZE);
         cJSON_AddNumberToObject(reply, "radio_mode", DB_PARAM_RADIO_MODE);
         cJSON_AddNumberToObject(reply, "channel", DB_PARAM_CHANNEL);
         cJSON_AddBoolToObject(reply, "rtcm_uart_active", db_rtcm_uart_is_active());

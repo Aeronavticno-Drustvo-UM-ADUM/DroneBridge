@@ -748,9 +748,9 @@ STAGE_LABELS = [
     ("serial_rx", "serial port in"), ("serial_error", "serial port errors"),
     ("mav_valid", "MAVLink from serial"), ("mav_unknown", "other MAVLink from serial"),
     ("mav_invalid", "bad MAVLink from serial"),
-    # Counted on both paths (serial on the robot AIR / GND, radio on the plane AIR). Valid = unsigned, CRC good,
-    # payload 1..59 bytes (firmware with the dialect v2 check; older firmware counts only full 57-byte payloads).
-    ("pvt_13000_seen", "ADUM_GPS_PVT seen"), ("pvt_13000_valid", "ADUM_GPS_PVT valid"),
+    # Valid = unsigned, CRC good, payload 1..59 bytes. Firmware before the radio_pvt_* counters counted PVT from the
+    # radio in pvt_13000_* too; now pvt_13000_* is the serial port only.
+    ("pvt_13000_seen", "ADUM_GPS_PVT from serial"), ("pvt_13000_valid", "ADUM_GPS_PVT from serial, valid"),
     ("rtcm_input", "RTCM bytes in"), ("rtcm_valid", "RTCM frames valid"), ("rtcm_skipped", "RTCM junk skipped"),
     ("radio_queued", "radio: queued"), ("radio_queue_drop", "radio: queue full, dropped"),
     ("radio_submitted", "radio: sent"), ("radio_submit_fail", "radio: send refused"),
@@ -761,6 +761,7 @@ STAGE_LABELS = [
     ("radio_rx_queue_drop", "radio: received but dropped (queue full)"),
     ("radio_mav_valid", "MAVLink from radio"), ("radio_mav_unknown", "other MAVLink from radio"),
     ("radio_mav_invalid", "bad MAVLink from radio"),
+    ("radio_pvt_13000_seen", "ADUM_GPS_PVT from radio"), ("radio_pvt_13000_valid", "ADUM_GPS_PVT from radio, valid"),
     ("rtcm_output", "RTK output written"), ("rtcm_output_drop", "RTK output dropped"),
 ]
 MODE_NAMES = PARAMS[0][5]
@@ -772,6 +773,11 @@ def format_status(reply: dict, previous: dict | None, seconds: float) -> str:
     lines = [f"{MODE_NAMES.get(reply.get('radio_mode'), reply.get('radio_mode'))}  channel {reply.get('channel')}  "
              f"up {up // 3600}:{up // 60 % 60:02d}:{up % 60:02d}  free heap {reply.get('free_heap')}  "
              f"RTK GPS output {'active' if reply.get('rtcm_uart_active') else 'not active (normal on a GND)'}",
+             f"last start: {reply.get('reset_reason', '?')}  lowest free heap {reply.get('min_free_heap', '?')}  "
+             f"largest free block {reply.get('largest_free_block', '?')}  "
+             f"stack never used: radio {reply.get('stack_free_radio', '?')} control {reply.get('stack_free_control', '?')}  "
+             f"queue peaks: send {reply.get('send_queue_peak', '?')}/{reply.get('send_queue_size', '?')} "
+             f"receive {reply.get('rx_queue_peak', '?')}/{reply.get('rx_queue_size', '?')}",
              "",
              f"{'stage':<28} {'count':>9} {'per s':>7} {'bytes':>11} {'B/s':>8} {'last':>8}"]
     stages = reply.get("stages", {})
