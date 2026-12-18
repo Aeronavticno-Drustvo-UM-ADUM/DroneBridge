@@ -930,7 +930,7 @@ void db_start_control_module() {
         case DB_WIFI_MODE_ESPNOW_AIR:
             created = xTaskCreate(&control_module_esp_now, /**< Task function for ESP-NOW communication */
                         "control_espnow",           /**< Task name (for debugging) */
-                        40960,                  /**< Stack size (in bytes) */
+                        DB_CONTROL_ESPNOW_TASK_STACK_SIZE,  /**< Stack size (in bytes) */
                         NULL,                   /**< Task parameters (unused) */
                         5,                         /**< Task priority */
                         NULL                   /**< Task handle (unused) */

@@ -738,7 +738,7 @@ _Noreturn void process_espnow_data() {
  * Start task that handles ESP-NOW data
  */
 void db_start_espnow_module() {
-    const BaseType_t created = xTaskCreate(&process_espnow_data, "db_espnow", 40960, NULL, 5, NULL);
+    const BaseType_t created = xTaskCreate(&process_espnow_data, "db_espnow", DB_ESPNOW_TASK_STACK_SIZE, NULL, 5, NULL);
     if (created != pdPASS) {
         // Without this task the radio never sends or receives. Say so loudly and in the status counters;
         // the management console keeps running so the failure can be read over USB.

@@ -29,6 +29,11 @@
 #include "db_espnow_wire.h"
 
 #define ESPNOW_QUEUE_SIZE   6
+// Task stacks were 40960 bytes each. Measured on the C3 bench (MAVLink, Dec 2026): the radio task used ~2 KB and the
+// ESP-NOW control task ~10 KB. Lowered a little, keeping a big margin for code paths not yet measured (RTCM, config).
+// Check stack_free_radio / stack_free_control in status after changing anything here.
+#define DB_ESPNOW_TASK_STACK_SIZE           (24 * 1024)
+#define DB_CONTROL_ESPNOW_TASK_STACK_SIZE   (32 * 1024)
 #define DB_ESPNOW_SEND_QUEUE_SIZE   16  // radio TX queue: room for bursts of packed RTCM next to telemetry
 #define DB_ESPNOW_RTCM_ENQUEUE_WAIT_MS 10   // how long a correction packet may wait for a free TX queue slot
 #define DB_ESPNOW_SEND_QUEUE_WAIT_MS 10   // how long a packet from the serial port may wait for a free TX queue slot
