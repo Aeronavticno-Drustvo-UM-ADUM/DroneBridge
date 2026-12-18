@@ -333,7 +333,7 @@ void db_espnow_process_rcv_data(uint8_t *data, uint16_t data_len, uint8_t *src_a
         db_uart_evt.data = malloc(db_uart_evt.data_len);
         if (db_uart_evt.data == NULL) {
             atomic_fetch_add(&s_rx_queue_dropped, 1);
-            db_diag_record(DB_DIAG_RADIO_QUEUE_DROP, 0);
+            db_diag_record(DB_DIAG_RADIO_RX_QUEUE_DROP, db_uart_evt.data_len);
             return;
         }
         memcpy(db_uart_evt.data, payload, db_uart_evt.data_len);
@@ -342,7 +342,7 @@ void db_espnow_process_rcv_data(uint8_t *data, uint16_t data_len, uint8_t *src_a
         db_uart_evt.origin = origin;
         if (xQueueSend(db_uart_write_queue, &db_uart_evt, 0) != pdTRUE) {
             atomic_fetch_add(&s_rx_queue_dropped, 1);
-            db_diag_record(DB_DIAG_RADIO_QUEUE_DROP, 0);
+            db_diag_record(DB_DIAG_RADIO_RX_QUEUE_DROP, db_uart_evt.data_len);
             free(db_uart_evt.data);
         } else {
             if (info.type == DB_ESP_NOW_PACKET_TYPE_RTCM) s_rtcm_received++;
@@ -425,7 +425,7 @@ static void db_espnow_receive_callback(const esp_now_recv_info_t *recv_info, con
     recv_cb->data = malloc(len);
     if (recv_cb->data == NULL) {
         atomic_fetch_add(&s_rx_queue_dropped, 1);
-        db_diag_record(DB_DIAG_RADIO_QUEUE_DROP, 0);
+        db_diag_record(DB_DIAG_RADIO_RX_QUEUE_DROP, (uint32_t) len);
         return;
     }
     memcpy(recv_cb->data, data, len);
@@ -439,7 +439,7 @@ static void db_espnow_receive_callback(const esp_now_recv_info_t *recv_info, con
 #endif
     if (db_espnow_send_recv_callback_queue == NULL || xQueueSend(db_espnow_send_recv_callback_queue, &evt, 0) != pdTRUE) {
         atomic_fetch_add(&s_rx_queue_dropped, 1);
-        db_diag_record(DB_DIAG_RADIO_QUEUE_DROP, 0);
+        db_diag_record(DB_DIAG_RADIO_RX_QUEUE_DROP, (uint32_t) len);
         free(recv_cb->data);
     }
 }

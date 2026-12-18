@@ -19,7 +19,7 @@ static const char *const s_names[DB_DIAG_COUNT] = {
     "rtcm_input", "rtcm_valid", "rtcm_skipped", "radio_queued", "radio_submitted", "radio_tx_callback_ok",
     "radio_tx_callback_fail", "radio_rx_accepted", "radio_rx_rejected", "radio_queue_drop", "rtcm_output", "rtcm_output_drop",
     "radio_submit_fail", "radio_mav_valid", "radio_mav_unknown", "radio_mav_invalid",
-    "radio_callback_timeout", "task_start_fail"
+    "radio_callback_timeout", "task_start_fail", "radio_rx_queue_drop"
 };
 
 /** Record local evidence with bounded work and no allocation or logging in a callback. */

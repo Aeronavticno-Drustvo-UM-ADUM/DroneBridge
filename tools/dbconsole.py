@@ -758,6 +758,7 @@ STAGE_LABELS = [
     ("radio_callback_timeout", "radio: send done never came"),
     ("task_start_fail", "tasks that failed to start (must be 0)"),
     ("radio_rx_accepted", "radio: received"), ("radio_rx_rejected", "radio: rejected"),
+    ("radio_rx_queue_drop", "radio: received but dropped (queue full)"),
     ("radio_mav_valid", "MAVLink from radio"), ("radio_mav_unknown", "other MAVLink from radio"),
     ("radio_mav_invalid", "bad MAVLink from radio"),
     ("rtcm_output", "RTK output written"), ("rtcm_output_drop", "RTK output dropped"),
