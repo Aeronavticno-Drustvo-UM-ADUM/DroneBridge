@@ -27,6 +27,11 @@
 #include "db_mavlink_parser.h"
 
 #define UART_NUM UART_NUM_1             // The UART interface of the ESP32 we use
+#define DB_SERIAL_RX_BUFFER_SIZE 4096   // bytes received from the FC / GCS waiting to be read
+// Bytes waiting to be sent to the FC / GCS. Was 0: then every write waited until its bytes had left the pin
+// (10-25 ms per radio packet at 230400 baud) and the control task could not read the serial port or empty
+// the radio receive queue meanwhile. With a buffer the write returns at once; it still waits if the buffer is full.
+#define DB_SERIAL_TX_BUFFER_SIZE 4096
 
 enum DB_MAVLINK_DATA_ORIGIN {
     DB_MAVLINK_DATA_ORIGIN_SERIAL,

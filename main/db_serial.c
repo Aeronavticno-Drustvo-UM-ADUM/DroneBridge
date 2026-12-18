@@ -102,7 +102,7 @@ esp_err_t open_uart_serial_socket() {
     ESP_ERROR_CHECK(uart_set_pin(UART_NUM, DB_PARAM_GPIO_TX, DB_PARAM_GPIO_RX,
                                  flow_control ? DB_PARAM_GPIO_RTS : UART_PIN_NO_CHANGE,
                                  flow_control ? DB_PARAM_GPIO_CTS : UART_PIN_NO_CHANGE));
-    return uart_driver_install(UART_NUM, 4096, 0, 16, &s_uart_events, 0);
+    return uart_driver_install(UART_NUM, DB_SERIAL_RX_BUFFER_SIZE, DB_SERIAL_TX_BUFFER_SIZE, 16, &s_uart_events, 0);
 }
 
 /**
