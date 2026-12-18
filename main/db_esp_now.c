@@ -608,7 +608,7 @@ bool db_espnow_schedule_internal_telemetry_packet() {
     evt.data_len = payload_size;
     evt.packet_type = DB_ESP_NOW_PACKET_TYPE_INTERNAL_TELEMETRY;
     // Never wait here: this runs in the ESP-NOW task, the only task that empties db_espnow_send_queue. Waiting for a
-    // free slot blocked the task on itself for ESPNOW_MAXDELAY per sent packet whenever the queue was full (data
+    // free slot blocked the task on itself for 512 ms per sent packet whenever the queue was full (data
     // bursts), which throttled the whole link to ~2 packets/s. If the queue is full, the caller retries later.
     if (xQueueSend(db_espnow_send_queue, &evt, 0) != pdTRUE) {
         ESP_LOGD(TAG, "Send queue full - internal telemetry frame postponed");

@@ -212,13 +212,18 @@ void db_send_to_all_espnow(uint8_t data[], const uint16_t *data_length) {
     evt.data = malloc(*data_length);
     if (evt.data == NULL) {
         ESP_LOGW(TAG, "ESP-NOW TX allocation failed");
+        db_diag_record(DB_DIAG_RADIO_QUEUE_DROP, *data_length);
         return;
     }
     memcpy(evt.data, data, *data_length);
     evt.data_len = *data_length;
     evt.packet_type = DB_ESP_NOW_PACKET_TYPE_DATA;
-    if (xQueueSend(db_espnow_send_queue, &evt, ESPNOW_MAXDELAY) != pdTRUE) {
-        ESP_LOGW(TAG, "Send to db_espnow_send_queue queue fail");
+    // This runs in the task that reads the serial port. While it waits here, nobody reads the port and its
+    // 4096-byte buffer fills (about 180 ms at 230400 baud). So wait only a short time for a free slot;
+    // if the radio queue is still full, drop this packet and count it.
+    if (xQueueSend(db_espnow_send_queue, &evt, pdMS_TO_TICKS(DB_ESPNOW_SEND_QUEUE_WAIT_MS)) != pdTRUE) {
+        // Debug level only: the drop is already counted, and a log line per dropped packet slows this task down.
+        ESP_LOGD(TAG, "Send to db_espnow_send_queue queue fail");
         db_diag_record(DB_DIAG_RADIO_QUEUE_DROP, *data_length);
         free(evt.data);
     } else {
