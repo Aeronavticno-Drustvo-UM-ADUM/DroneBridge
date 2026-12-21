@@ -56,7 +56,19 @@ Clients (fixme repo): `esp32/tools/base_setup.py --config <copy with url = "rfc2
 receives nothing over the tunnel (same as its parked rfc2217 issue with uartstream).
 Bench 2026-12-21 (indoor, 1 m): base `--show` OK (0.5 s, 0 drop); rover NAV-PVT 10 Hz through the tunnel, probe
 `$CFGNMEA*00` -> `$Fail,1*3F`; `CFGMSG,0,3` no reply (rover in binary output); idle exit 30.7 s on both nodes.
-Not verified: RTCM forwarding during a tunnel (base not READY indoors). The host tool exits if the base USB port drops.
+Outdoor 2026-12-21: RTCM keeps flowing during base and rover tunnels (robot `RL` 8 frames/2 s, 0 CRC). The host tool
+exits if the base USB port drops.
+
+## Field tests (outdoor)
+```sh
+uv run adum/tools/walk_log.py          # live status per 2 s (RTK mode, hAcc, RTCM age per type + frames, RSSI, distance
+                                       # to base, warnings); type a note + Enter = MARK; Ctrl-C ends
+#   -> adum/results/rtk_rover/walk_<UTC>/: raw.bin, telemetry.jsonl, status.csv, events.log, esp.log, summary.json
+uv run adum/tools/gnss_tunnel.py base --fixed-baud > <dir>/tunnel.log &   # then, while it runs:
+uv run adum/tools/rtcm_outage.py --lead 30 --outage 30 --cycles 3 --after 30 --fix-log <dir>/tunnel.log
+#   X20P RTCM output off/on (RAM); on-phase extends until the rover is FIX again; restores on Ctrl-C/SIGTERM
+```
+Both own the base USB (walk_log directly, rtcm_outage through the tunnel): never run them at the same time.
 
 ## ESP32-C3 USB facts (found 2026-12-21)
 - Boards: ESP32-C3 rev 0.4, 4 MB embedded flash; firmware image header says 2 MB (upstream default), works.

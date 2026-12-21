@@ -1,4 +1,4 @@
-# STATUS (2026-12-21)
+# STATUS (2026-12-21 15:30 UTC)
 
 ## Context
 - ADUM ESP-NOW link: base (GND) → robot (AIR) RTCM; robot computer → aircraft (AIR, INAV) ADUM_GPS_PVT (inav `lib/main/MAVLink/adum.xml`, msg 13000); telemetry robot/aircraft → GS.
@@ -6,29 +6,41 @@
 - Branch `master+mst` = upstream master `74e3c61` + `adum/` + `components/adum_rtk_base/` (incl. shared `adum_gnss_tunnel.[ch]`) + `components/adum_rtk_rover/` + guarded hooks in `main/main.c` and `main/db_serial.c`. No `ground_station_RTK` code.
 - Rules: short functional tests (≤15 s captures); long/statistics runs only at milestone end. Mission = range: fix the link at range, never shorten it.
 
-## Active item: none (owner picks from Next items)
+## Active item: none. Proposed next: item 1 (owner to confirm)
 
 ## Next items (in order)
-1. ESP-NOW range fix (owner: mission is range; outdoor at robot range RSSI -84..-91 dBm, 10-35 % RTCM frames lost, 0 CRC, rover never FIXED): RTCM packet repetition + dedup, LR PHY rate 250/500 kbit/s, antennas.
-2. Tunnel: verify RTCM keeps flowing (robot `RL` c0, frames continue) during a base and a rover tunnel; needs base READY (antenna outside). Bench 2026-12-21 passed everything else (`adum/README.md` "GNSS UART tunnel").
-3. Base recovery bug: after base ESP restart with X20P still powered, step f failed every ~40 s for ~38 min ("no matching RTCM 1005"); fresh firmware boot recovered at once. Diag lines in `verify_fixed` (fe717c4). Reproduce: `flash_node.py base --reset`, X20P kept powered.
-4. Base-reported lost packets `l` 1505 in 450 s with robot 1 m away while all frames/telemetry arrive: find what GND counts.
+1. ESP-NOW range fix. Done criterion: rover RTK FIXED with ≥ 95 % RTCM frames delivered at mission range (outdoor). Data 2026-12-21: ≤ 36 m ~100 %; 44-45 m RSSI -84..-91 dBm → 75-88 % frames, age up to 4 s, still FIXED; morning at robot range (same RSSI band) never FIXED. Options: RTCM packet repetition + dedup on robot (2x ≈ +0.5 kB/s, airtime ok), LR PHY 250/500 kbit/s (needs explicit `esp_wifi_config_espnow_rate`, all 3 nodes together; now 11B 1 Mbit/s default, "LR Mode is set" log misleading), antennas. Airtime now ~1.5 % (est.), 250 kbit/s + 3x RTCM ~12 %.
+2. Base recovery bug: after base ESP restart with X20P still powered, step f failed every ~40 s for ~38 min ("no matching RTCM 1005"); fresh firmware boot recovered at once. Diag lines in `verify_fixed` (fe717c4). Reproduce: `flash_node.py base --reset`, X20P kept powered.
+3. Hand-over to GNSS/FC owner (not own work, inform owner): (a) during an RTCM gap UM626N keeps FIXED ~55 s while height drifts ~1-1.5 mm/s, vAcc does not show it (fixme `um626n/docs/UM626N_reference.md` §13.2); (b) UM626N gives no correction age (`lastCorrectionAge` 0, `diffSoln` unreliable) → robot node `RA` age must reach the FC (ADUM_GPS_PVT interface decision) to gate landings.
+
+## Results 2026-12-21 (outdoor, base + rover ~0-45 m)
+- Verdict to owner: not yet cleared for landings (items 1 + 3; real aircraft path robot computer → aircraft → INAV, flight, long runs, reference-point accuracy all untested).
+- Base resurveyed outside 14:58 (accuracy 2.9 m, survey valid after 1 s). Base RTCM quality 14:52 (`rtcm_quality.py` via tunnel 4101): 18.1 dual-band sats, L1 CN0 46/40/44 dB-Hz, GPS lock<32 s 14 % (> 5 % limit: base antenna spot). Capture `adum/results/rtk_rover/base_quality/`.
+- Base config = fixme UM626N profile (SP6, B1C off, B1I in 1124); `rtk_base_cfg_gen.h` matches `rtk_base.toml`.
+- Walk `walk_20261221T145548Z`: FIXED whole walk to 45 m, hAcc 0.015-0.05 m, flip of robot ~15:03:20 → only hAcc 2-3x for ~20 s.
+- RTCM outage standing (`outage_20261221T152018Z`, 90 s): FIXED held 53-57 s, then FLOAT (hAcc 0.07 m); re-FIXED 7-10 s after RTCM back (= fixme §13.2).
+- RTCM outage moving (`outage_moving_20261221T152529Z`, 3 × 30 s): FIXED in 110/110 status lines, hAcc ≤ 0.117 m, vAcc ≤ 0.131 m (self-reported; peaks while RTCM on → movement/shading).
+- Bandwidth: base → robot 531 B/s (4 RTCM frames/s), robot → base 200 B/s (STATUSTEXT 2.2/s, HEARTBEAT 2/s, RADIO_STATUS 0.9/s).
+- Tunnels: rover (4102) and base (4101) both used with RTCM flowing (RL f8 c0 during passthrough) → former item "tunnel RTCM check" done.
+- `l` explained: GND counts robot→base ESP-NOW seq gaps (`main/db_esp_now.c:354`), cumulative; jumps to ≈ robot packet count after a base restart (new peer starts at seq 0). Real losses only at range (-73 dBm: ~1 per few s).
 
 ## Current system
 | Node | Board | Firmware | Function |
 |---|---|---|---|
-| base (GND) | C3 `F0:9E:9E:AD:6D:94` | `c3_base` d53da5e | X20P on UART1 GPIO1/0 (115200, auto-baud), RAM config `adum/nodes/rtk_base.toml`; NVS rewritten 2026-12-21 13:37 → new survey running indoors (obs=0), position stored in NVS `adum_rtk/base_pos` when valid (moved antenna → `flash_node.py base --resurvey`); CRC-valid RTCM → GPS_RTCM_DATA → ESP-NOW (1005/1074/1094/1124 at 1 Hz, ~425 B/s). USB = data port + ESP log; GNSS tunnel compid 220 |
+| base (GND) | C3 `F0:9E:9E:AD:6D:94` | `c3_base` d53da5e | X20P on UART1 GPIO1/0 (115200, auto-baud), RAM config `adum/nodes/rtk_base.toml`; position stored in NVS `adum_rtk/base_pos` (outside survey 14:58, 2.9 m; moved antenna → `flash_node.py base --resurvey`); CRC-valid RTCM → GPS_RTCM_DATA → ESP-NOW (1005/1074/1094/1124 at 1 Hz). USB = data port + ESP log; GNSS tunnel compid 220 |
 | robot (AIR) | C3 `1C:DB:D4:EA:CC:D0` | `c3_rover` d53da5e | GPS_RTCM_DATA → reassembly, CRC24Q, stale 2 s → UART0 TX=GPIO10/RX=8 115200 → UM626N (binary NAV-PVT mode); NAV-PVT parsed (10 Hz); STATUSTEXT RV/RP/RA/RL/RT every 2 s → base. UART1 = MAVLink to robot computer (pins 21/20 ASSUMPTION, owner to confirm). Console USB; GNSS tunnel compid 221 |
 
-Telemetry lines: `RV` fix/carrSoln/d=diffSoln (unreliable)/sv/hAcc/vAcc m/pDOP/PVT age s/PVT Hz; `RP` lat/lon deg, hMSL m; `RA` per RTCM type age of last frame sent to rover s; `RL` per 2 s: frames, crc, incomplete, stale, uart_full, q_full, max gap s, ra/rg RSSI dBm (robot rx / base rx), l base lost pkts; `RT` TX probe sent/replies/last reply, uptime s.
-Tools: `flash_node.py <node> [--fw-only|--nvs-only|--resurvey|--reset]`, `build_fw.sh <variant>` (one at a time), `usb_log.py`, `robot_telem.py`, `rtcm_rx_check.py`, `gnss_tunnel.py` (owns base USB; 4101 base X20P, 4102 rover).
+Telemetry lines: `RV` fix/carrSoln (FIX/FLT/NONE)/d=diffSoln (unreliable)/sv/hAcc/vAcc m/pDOP/PVT age s/PVT Hz; `RP` lat/lon deg, hMSL m; `RA` per RTCM type age of last frame sent to rover s; `RL` per 2 s: frames, crc, incomplete, stale, uart_full, q_full, max gap s, ra/rg RSSI dBm (robot rx / base rx), l base lost pkts (cumulative); `RT` TX probe sent/replies/last reply, uptime s.
+Tools (`adum/tools/`, one port owner at a time): `flash_node.py <node> [--fw-only|--nvs-only|--resurvey|--reset]`, `build_fw.sh <variant>` (one at a time), `usb_log.py`, `robot_telem.py`, `walk_log.py` (field test: live status line + raw/jsonl/status.csv/events.log, notes via Enter), `rtcm_rx_check.py`, `gnss_tunnel.py` (owns base USB; 4101 base X20P, 4102 rover; use `--fixed-baud` with tools that open at another baud), `rtcm_outage.py` (needs tunnel; X20P RTCM off/on in RAM: `--lead --outage --cycles --after --fix-log tunnel.log`, restores on Ctrl-C/SIGTERM). Base RTCM quality: fixme `esp32/tools/rtcm_quality.py rfc2217://localhost:4101`.
 
 ## Parked
+- Robot telemetry is a 2 s snapshot: short events (flip, brief FLOAT) fall between samples. Option: robot sends worst-of-2 s (min sv, max hAcc, any non-FIX).
+- `l` first-packet artefact after base restart: fix option = first-packet init in `main/db_esp_now.c` (upstream code, guarded hook), not applied.
+- `gnss_tunnel.py` restarted while old instance still alive → "Address already in use" in serve threads, process keeps running without TCP ports: wait for old one to exit.
 - `um626cmd.py` (fixme) over rfc2217: uartstream2 only 2/8 replies; over the tunnel 0 bytes, while a plain pyserial rfc2217 client gets everything.
 - Rover `CFGMSG,0,3` gives no reply in binary output mode (probe `$CFGNMEA*00` → `$Fail` does).
 - `gnss_tunnel.py` exits on base USB drop ("readiness to read but returned no data", seen once, base not reset); no reconnect.
 - Tunnel SERIAL_CONTROL also reaches the aircraft node → INAV; ASSUMPTION: INAV ignores msg 126.
-- Rover RX now read until empty each loop (d53da5e), also in normal operation.
 - GPS_RTCM_DATA fragment path (>180 B) untested on HW (frames so far ≤144 B); rover treats fragment id 3 as last.
 - ESP-NOW queue-full drops (DroneBridge warning only) not counted by base.
 - Base auto-baud: nmea-only/ubx-only/silent receiver not HW-tested; corrupt-NVS path untested.
