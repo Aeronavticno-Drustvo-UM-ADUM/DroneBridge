@@ -798,6 +798,18 @@ static bool verify_fixed(void)
         }
     }
     snprintf(s_reason, sizeof(s_reason), "no matching RTCM 1005 within %d ms", RB_PHASE_TIMEOUT_MS);
+    /* Diagnostics: receiver state while 1005 is missing (fix, satellites, RTCM types seen since the last stats line). */
+    if (s_rx.pvt_ok) {
+        uint32_t tacc; memcpy(&tacc, s_rx.pvt + 12, 4);
+        ESP_LOGW(TAG, "diag: NAV-PVT age %lld ms fixType=%u flags=0x%02x numSV=%u valid=0x%02x tAcc=%lu ns",
+                 (long long)(now_ms() - s_rx.pvt_ms), s_rx.pvt[20], s_rx.pvt[21], s_rx.pvt[23], s_rx.pvt[11], (unsigned long)tacc);
+    } else {
+        ESP_LOGW(TAG, "diag: no NAV-PVT received");
+    }
+    char types[160]; int n = 0;
+    for (int i = 0; i < RB_CNT_SLOTS && s_iv.rtcm[i].cnt && n < (int)sizeof(types) - 16; i++)
+        n += snprintf(types + n, sizeof(types) - n, " %lu=%lu", (unsigned long)s_iv.rtcm[i].id, (unsigned long)s_iv.rtcm[i].cnt);
+    ESP_LOGW(TAG, "diag: RTCM types since last stats:%s", n ? types : " none");
     return false;
 }
 
