@@ -34,6 +34,11 @@ menu "ADUM RTK base station"
         default n
         depends on ADUM_RTK_BASE
 
+    config ADUM_RTK_BASE_ESPNOW
+        bool "Forward CRC-valid RTCM3 frames as MAVLink GPS_RTCM_DATA over the DroneBridge radio (ESP-NOW)"
+        default y
+        depends on ADUM_RTK_BASE
+
     config ADUM_RTK_BASE_TEST_SURVEY_MAX_S
         int "TEST ONLY: override survey max time [s] (0 = use rtk_base.toml value)"
         default 0

@@ -27,6 +27,13 @@
 #endif
 #include "adum_rtk_base.h"
 #include "rtk_base_cfg_gen.h"
+#ifdef CONFIG_ADUM_RTK_BASE_ESPNOW
+#include "common/common.h"   /* fastmavlink (components/fmav_c_lib_v2) */
+/* DroneBridge main/ symbols (main/db_esp32_control.h, main/db_mavlink_msgs.h); declared here to avoid a main <-> component cycle */
+extern void db_send_to_all_radio_clients(uint8_t data[], uint16_t data_length);
+extern uint8_t db_get_mav_sys_id(void);
+extern uint8_t db_get_mav_comp_id(void);
+#endif
 
 static const char *TAG = "rtk_base";
 
@@ -68,6 +75,8 @@ static struct {
     int64_t rx_ms;                                            /* last time bytes arrived */
     uint32_t r1005_seq; int64_t r1005_xyz[3];                 /* last RTCM 1005 ECEF X/Y/Z [0.1 mm] */
 } s_rx;
+
+static bool s_ready;          /* BASE READY reached in this session */
 
 static uint8_t s_rxbuf[256];
 static uint8_t s_txbuf[RB_TX_PAYLOAD_MAX + 8];
@@ -146,6 +155,50 @@ static void on_ubx(const uint8_t *b, uint16_t n)
     }
 }
 
+/* ---------------------------------------------------------------- RTCM -> MAVLink GPS_RTCM_DATA -> ESP-NOW */
+
+#ifdef CONFIG_ADUM_RTK_BASE_ESPNOW
+#define RB_RTCM_CHUNK 180        /* GPS_RTCM_DATA data field [bytes] */
+#define RB_RTCM_MAX (4 * RB_RTCM_CHUNK)
+
+static struct { uint32_t frames, msgs, bytes, dropped; } s_fw;   /* forwarded since the last stats line */
+static struct { uint32_t frames, msgs, dropped; } s_fw_tot;      /* cumulative this boot */
+static uint8_t s_fw_seq_id;                                      /* MAVLink RTCM sequence id (5 bit), per RTCM frame */
+static fmav_status_t s_fw_status;                                /* private MAVLink packet sequence */
+static uint8_t s_fw_buf[FASTMAVLINK_MSG_GPS_RTCM_DATA_FRAME_LEN_MAX];
+
+/** Send one GPS_RTCM_DATA message (flags, len, up to 180 data bytes) to the radio. */
+static void fw_send(uint8_t flags, const uint8_t *data, uint8_t len)
+{
+    uint8_t d[RB_RTCM_CHUNK] = {0};
+    memcpy(d, data, len);
+    uint16_t n = fmav_msg_gps_rtcm_data_pack_to_frame_buf(s_fw_buf, db_get_mav_sys_id(), db_get_mav_comp_id(),
+                                                          flags, len, d, &s_fw_status);
+    db_send_to_all_radio_clients(s_fw_buf, n);
+    s_fw.msgs++; s_fw_tot.msgs++; s_fw.bytes += n;
+}
+
+/** Forward one CRC-valid RTCM3 frame (unmodified) as 1..4 GPS_RTCM_DATA messages; frames > 720 B are dropped and counted. */
+static void fw_rtcm(const uint8_t *f, uint16_t n)
+{
+    if (!s_ready) return;
+    if (n > RB_RTCM_MAX) { s_fw.dropped++; s_fw_tot.dropped++; return; }
+    s_fw.frames++; s_fw_tot.frames++;
+    if (n <= RB_RTCM_CHUNK) { fw_send(0, f, (uint8_t)n); return; }
+    uint8_t sid = s_fw_seq_id++ & 0x1F;
+    uint8_t nfrag = (uint8_t)((n + RB_RTCM_CHUNK - 1) / RB_RTCM_CHUNK);
+    if (n % RB_RTCM_CHUNK == 0 && nfrag < 4) nfrag++;   /* a full last fragment needs a terminating short (empty) one */
+    for (uint8_t i = 0; i < nfrag; i++) {
+        uint16_t off = (uint16_t)(i * RB_RTCM_CHUNK);
+        uint8_t len = off >= n ? 0 : (uint8_t)((n - off) < RB_RTCM_CHUNK ? (n - off) : RB_RTCM_CHUNK);
+        fw_send((uint8_t)(1 | (i << 1) | (sid << 3)), f + off, len);
+    }
+}
+#else
+/** Forwarding disabled. */
+static void fw_rtcm(const uint8_t *f, uint16_t n) { (void)f; (void)n; }
+#endif
+
 /** Feed one received byte to the framer; verified frames go to the counters/handlers, bad ones to error counts. */
 static void fr_push(uint8_t b)
 {
@@ -182,6 +235,7 @@ static void fr_push(uint8_t b)
                 uint32_t rx = ((uint32_t)s_fr.buf[s_fr.n - 3] << 16) | (s_fr.buf[s_fr.n - 2] << 8) | s_fr.buf[s_fr.n - 1];
                 if (crc == rx) {
                     s_ok_rtcm++;
+                    fw_rtcm(s_fr.buf, s_fr.n);
                     if (s_fr.n >= 5) {
                         uint32_t type = (s_fr.buf[3] << 4) | (s_fr.buf[4] >> 4);
                         cnt_inc(s_iv.rtcm, type);
@@ -841,6 +895,12 @@ static void log_stats(uint32_t ms)
              "stack free min %u B", (unsigned long)(s_iv.bytes * 1000ull / ms), (unsigned long)s_err_ubx, (unsigned long)s_err_rtcm,
              (unsigned long)s_err_nmea, (unsigned long)s_err_len, (unsigned long)s_iv.overflow,
              (unsigned)uxTaskGetStackHighWaterMark(NULL));
+#ifdef CONFIG_ADUM_RTK_BASE_ESPNOW
+    ESP_LOGI(TAG, "espnow fwd: %lu RTCM frames, %lu MAVLink msgs, %lu B/s to radio, dropped %lu (>720 B) (total %lu frames, %lu msgs, %lu dropped)",
+             (unsigned long)s_fw.frames, (unsigned long)s_fw.msgs, (unsigned long)(s_fw.bytes * 1000ull / ms), (unsigned long)s_fw.dropped,
+             (unsigned long)s_fw_tot.frames, (unsigned long)s_fw_tot.msgs, (unsigned long)s_fw_tot.dropped);
+    memset(&s_fw, 0, sizeof(s_fw));
+#endif
     if (s_rx.pvt_ok) {
         int32_t lon, lat; uint32_t hacc;
         memcpy(&lon, s_rx.pvt + 24, 4); memcpy(&lat, s_rx.pvt + 28, 4); memcpy(&hacc, s_rx.pvt + 40, 4);
@@ -899,7 +959,6 @@ static void run_monitor(void)
     }
 }
 
-static bool s_ready;          /* BASE READY reached in this session */
 static bool s_force_reset;    /* next session must start with CFG-RST (fallback after a d/e failure) */
 static unsigned s_fails;      /* consecutive failed sessions */
 

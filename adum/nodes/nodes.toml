@@ -25,8 +25,11 @@ esp32_mode = 5          # ESP-NOW GND
 espnow_air2air = 0
 
 [nodes.robot]
-usb_serial = "F0:9E:9E:AD:DD:3C"
+usb_serial = "1C:DB:D4:EA:CC:D0"   # ESP32-C3 (chip checked 2026-12-21); old bench board: F0:9E:9E:AD:DD:3C
 variant = "c3_usb"      # bench: USB data port; later c3_uart
+gpio_tx = 10            # UART to UM626N rover (used by c3_uart / F2 raw RTCM out)
+gpio_rx = 8
+baud = 115200           # bd (overrides [common]; ignored by the c3_usb variant)
 esp32_mode = 4          # ESP-NOW AIR
 espnow_air2air = 1      # receives INAV HEARTBEAT from the aircraft node
 
