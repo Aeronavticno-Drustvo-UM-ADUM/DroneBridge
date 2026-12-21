@@ -20,7 +20,7 @@ port = "UART2"                             # receiver port wired to the ESP: mes
 # accuracy (what RTK gives) is not affected.
 [survey_in]
 accuracy_limit_m = 5.0     # stop when the averaged position is this good [m]
-max_time_s = 30            # ... or after this many seconds of survey, whichever is first [s]
+max_time_s = 120           # ... or after this many seconds with observations, whichever is first [s]
 min_time_s = 1             # receiver minimum survey duration [s]
 start_timeout_s = 300      # give up if the survey has not started (no fix) within this [s]
 

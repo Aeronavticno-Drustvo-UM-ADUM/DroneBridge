@@ -6,7 +6,7 @@
 typedef struct {uint32_t key_id; uint8_t size_bytes; uint32_t value; const char *name;} rtk_cfg_key_t;
 
 #define RTK_CFG_PORT_BAUD 115200u
-#define RTK_SVIN_MAX_TIME_S 30u
+#define RTK_SVIN_MAX_TIME_S 120u
 #define RTK_SVIN_START_TIMEOUT_S 300u
 #define RTK_SVIN_ACC_LIMIT_01MM 50000u  /* 5.0 m */
 #define RTK_SVIN_MIN_TIME_S 1u

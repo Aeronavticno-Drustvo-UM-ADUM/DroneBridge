@@ -7,6 +7,11 @@ Usage:
   python3 adum/tools/flash_node.py gnd --dry-run      # print CSV and commands
   python3 adum/tools/flash_node.py gnd --reset        # restart the board into the firmware (watchdog reset, no BOOT button)
 
+RTK base (node "base"): the surveyed position is stored in the ESP NVS (namespace "adum_rtk"), not in the receiver.
+  python3 adum/tools/flash_node.py base --fw-only     # firmware only: keeps NVS, so the stored base position stays
+  python3 adum/tools/flash_node.py base --resurvey    # = --nvs-only: rewrites the NVS image, erases the stored position -> new survey at next boot
+A moved base is NOT detected automatically: run --resurvey after moving it.
+
 Variants (nodes.toml `variant`): c3_usb, c3_uart, c3_base (firmware from adum/build/<variant>).
 The board is found by its USB serial number (/dev/serial/by-id). Boards running the c3_usb variant keep
 USB-Serial/JTAG active, so esptool can reset them into the bootloader without the BOOT button.
@@ -73,11 +78,17 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("node")
     ap.add_argument("--nvs-only", action="store_true")
+    ap.add_argument("--resurvey", action="store_true", help="alias of --nvs-only: erases the stored RTK base position (new survey)")
+    ap.add_argument("--fw-only", action="store_true", help="firmware only, NVS untouched (keeps the stored RTK base position)")
     ap.add_argument("--reset", action="store_true", help="only reset the board")
     ap.add_argument("--variant", help="override the firmware variant of nodes.toml (e.g. c3_base_test)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--baud", type=int, default=460800, help="esptool baud (ignored on USB-Serial/JTAG)")
     a = ap.parse_args()
+    if a.resurvey:
+        a.nvs_only = True
+    if a.fw_only and a.nvs_only:
+        sys.exit("--fw-only and --nvs-only/--resurvey exclude each other")
 
     cfg = tomllib.load((ADUM / "nodes" / "nodes.toml").open("rb"))
     if a.node not in cfg["nodes"]:
@@ -106,6 +117,8 @@ def main() -> None:
 
     images = ["0x9000", str(bin_path)]
     cwd = None
+    if a.fw_only:
+        images = []
     if not a.nvs_only:
         build = ADUM / "build" / variant
         flash_args = (build / "flash_args").read_text().split()

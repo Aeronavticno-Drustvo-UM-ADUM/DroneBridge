@@ -24,6 +24,14 @@ uv run adum/tools/link_test.py --duration 300 [--spread] [--reset]
 Variants: `c3_usb` (data over native USB, `config_defaults/sdkconfig.defaults.USBSerial`), `c3_uart` (data on UART1, pins
 `gpio_tx`/`gpio_rx` in NVS).
 
+## RTK base station
+- Variant `c3_base` (node `base`): configures the X20P, surveys (<= 5 m or 120 s with observations), fixes the base and
+  stores the position in the ESP NVS (namespace `adum_rtk`); receiver writes stay in RAM.
+- Next boots skip the survey and use the stored position ("using stored base position").
+- `flash_node.py base --fw-only`: firmware update, stored position kept.
+- `flash_node.py base --resurvey` (= `--nvs-only`): rewrites NVS, erases the stored position, new survey at next boot.
+  Required after moving the base: no automatic distance check.
+
 ## ESP32-C3 USB facts (found 2026-12-21)
 - Boards: ESP32-C3 rev 0.4, 4 MB embedded flash; firmware image header says 2 MB (upstream default), works.
 - On the USB-Serial/JTAG port, DTR/RTS drive reset and GPIO9. RTS=1 with DTR=0 = reset. Linux raises

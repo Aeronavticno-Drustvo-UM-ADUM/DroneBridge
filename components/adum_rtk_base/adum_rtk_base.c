@@ -21,6 +21,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "nvs.h"
 #ifdef CONFIG_ADUM_RTK_BASE_LOG_VPRINTF
 #include "driver/usb_serial_jtag.h"
 #endif
@@ -613,12 +614,9 @@ static int64_t s_fix_xyz[3];   /* written fixed position [0.1 mm] */
 static uint32_t s_fix_acc;     /* written position accuracy [0.1 mm] */
 static rtk_cfg_key_t s_fix_keys[9];
 
-/** Write fixed ECEF mode (RAM) from the NAV-SVIN mean position (also kept in s_fix_*). True if all keys were accepted. */
-static bool write_fixed_from_svin(void)
+/** Write fixed ECEF mode (RAM): position m[] [cm] + hp[] [0.1 mm] + accuracy [0.1 mm]; also kept in s_fix_*. True if all keys were accepted. */
+static bool write_fixed(const int32_t m[3], const int8_t hp[3], uint32_t acc)
 {
-    const uint8_t *p = s_rx.svin;
-    int32_t m[3]; uint32_t acc;
-    memcpy(&m[0], p + 12, 4); memcpy(&m[1], p + 16, 4); memcpy(&m[2], p + 20, 4); memcpy(&acc, p + 28, 4);
     static const uint32_t ids[9] = {RTK_KEY_TMODE_POS_TYPE_ID, RTK_KEY_TMODE_ECEF_X_ID, RTK_KEY_TMODE_ECEF_X_HP_ID,
         RTK_KEY_TMODE_ECEF_Y_ID, RTK_KEY_TMODE_ECEF_Y_HP_ID, RTK_KEY_TMODE_ECEF_Z_ID, RTK_KEY_TMODE_ECEF_Z_HP_ID,
         RTK_KEY_TMODE_FIXED_POS_ACC_ID, RTK_KEY_TMODE_MODE_ID};
@@ -627,53 +625,101 @@ static bool write_fixed_from_svin(void)
         RTK_KEY_TMODE_FIXED_POS_ACC_SZ, RTK_KEY_TMODE_MODE_SZ};
     static const char *names[9] = {"CFG_TMODE_POS_TYPE", "CFG_TMODE_ECEF_X", "CFG_TMODE_ECEF_X_HP", "CFG_TMODE_ECEF_Y",
         "CFG_TMODE_ECEF_Y_HP", "CFG_TMODE_ECEF_Z", "CFG_TMODE_ECEF_Z_HP", "CFG_TMODE_FIXED_POS_ACC", "CFG_TMODE_MODE"};
-    const uint32_t vals[9] = {0, (uint32_t)m[0], (uint32_t)(int32_t)(int8_t)p[24], (uint32_t)m[1], (uint32_t)(int32_t)(int8_t)p[25],
-        (uint32_t)m[2], (uint32_t)(int32_t)(int8_t)p[26], acc, 2};
+    const uint32_t vals[9] = {0, (uint32_t)m[0], (uint32_t)(int32_t)hp[0], (uint32_t)m[1], (uint32_t)(int32_t)hp[1],
+        (uint32_t)m[2], (uint32_t)(int32_t)hp[2], acc, 2};
     for (int i = 0; i < 9; i++) s_fix_keys[i] = (rtk_cfg_key_t){ids[i], szs[i], vals[i], names[i]};
-    for (int i = 0; i < 3; i++) s_fix_xyz[i] = (int64_t)m[i] * 100 + (int8_t)p[24 + i];
+    for (int i = 0; i < 3; i++) s_fix_xyz[i] = (int64_t)m[i] * 100 + hp[i];
     s_fix_acc = acc;
     ESP_LOGI(TAG, "fixing base at ECEF cm X=%ld Y=%ld Z=%ld (+HP 0.1 mm %d/%d/%d)", (long)m[0], (long)m[1], (long)m[2],
-             (int8_t)p[24], (int8_t)p[25], (int8_t)p[26]);
+             hp[0], hp[1], hp[2]);
     return write_keys(s_fix_keys, 9) == 0;
 }
 
-/** Step f: wait for survey end (valid, or active and dur >= max time), fix the base at the mean and verify the fixed mode. */
-static bool step_survey_end(void)
+/** Write fixed ECEF mode (RAM) from the NAV-SVIN mean position. True if all keys were accepted. */
+static bool write_fixed_from_svin(void)
 {
-    ESP_LOGI(TAG, "survey-in: until valid (<= %lu x0.1mm) or %lu s of observations", (unsigned long)RTK_SVIN_ACC_LIMIT_01MM, (unsigned long)RB_SVIN_MAX_S);
-    const uint32_t epoch_ms = table_value("CFG_RATE_MEAS", 1000) * table_value("CFG_RATE_NAV", 1);
-    int64_t started = now_ms(), last_log = 0;
-    for (;;) {
-        uint32_t seen = s_rx.svin_seq;
-        int64_t end = now_ms() + 3000;
-        while (now_ms() < end && s_rx.svin_seq == seen) pump(20);
-        if (s_rx.svin_seq == seen) { snprintf(s_reason, sizeof(s_reason), "no NAV-SVIN message for 3 s"); return false; }
-        uint32_t dur, acc, obs; uint8_t valid, active;
-        svin_fields(&dur, &acc, &obs, &valid, &active);
-        int64_t now = now_ms();
-        if (now - last_log >= 5000) {
-            ESP_LOGI(TAG, "NAV-SVIN dur=%lu s obs=%lu meanAcc=%lu.%04lu m active=%u valid=%u", (unsigned long)dur, (unsigned long)obs,
-                     (unsigned long)(acc / 10000), (unsigned long)(acc % 10000), active, valid);
-            last_log = now;
-        }
-        if (valid) { ESP_LOGI(TAG, "survey valid after %lu s", (unsigned long)dur); break; }
-        /* time limit counts only epochs with a position observation (cold start: none for ~30 s, run 093345Z) */
-        uint32_t obs_s = (uint32_t)(((uint64_t)obs * epoch_ms) / 1000u);
-        if (active && obs_s >= RB_SVIN_MAX_S) {
-            ESP_LOGI(TAG, "survey time limit reached (%lu s with observations, %lu s total, %lu observations)",
-                     (unsigned long)obs_s, (unsigned long)dur, (unsigned long)obs);
-            break;
-        }
-        if ((!active || obs == 0) && (now - started) > (int64_t)RTK_SVIN_START_TIMEOUT_S * 1000) {
-            snprintf(s_reason, sizeof(s_reason), "survey inactive or no observations after %d s (no fix?)", RTK_SVIN_START_TIMEOUT_S); return false;
-        }
+    const uint8_t *p = s_rx.svin;
+    int32_t m[3]; uint32_t acc;
+    memcpy(&m[0], p + 12, 4); memcpy(&m[1], p + 16, 4); memcpy(&m[2], p + 20, 4); memcpy(&acc, p + 28, 4);
+    const int8_t hp[3] = {(int8_t)p[24], (int8_t)p[25], (int8_t)p[26]};
+    return write_fixed(m, hp, acc);
+}
+
+/* ---------------------------------------------------------------- stored base position (ESP NVS) */
+
+#define RB_NVS_NS "adum_rtk"     /* NVS namespace of the stored base position */
+#define RB_NVS_KEY "base_pos"    /* blob key */
+#define RB_POS_MAGIC 0x52544B42u /* "RTKB" */
+#define RB_POS_VERSION 1u
+
+/** Stored base position blob: ECEF [cm] + high-precision part [0.1 mm] + accuracy [0.1 mm]. */
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    int32_t xyz_cm[3];
+    int32_t hp_01mm[3];
+    uint32_t acc_01mm;
+} rb_pos_t;
+
+static int32_t s_surv_cm[3];    /* last survey result (set by step_survey_end) [cm] */
+static int8_t s_surv_hp[3];     /* [0.1 mm] */
+
+/** True if the blob has the right magic/version and plausible values (not all zero, HP within +-99, accuracy > 0). */
+static bool pos_valid(const rb_pos_t *r)
+{
+    if (r->magic != RB_POS_MAGIC || r->version != RB_POS_VERSION) return false;
+    if (r->acc_01mm == 0) return false;
+    if (r->xyz_cm[0] == 0 && r->xyz_cm[1] == 0 && r->xyz_cm[2] == 0) return false;
+    for (int i = 0; i < 3; i++) if (r->hp_01mm[i] < -99 || r->hp_01mm[i] > 99) return false;
+    return true;
+}
+
+/** Erase the stored base position (namespace key). */
+static void pos_erase(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(RB_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_erase_key(h, RB_NVS_KEY);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+/** Load the stored position. Return true if present and valid; corrupt data is logged and erased. */
+static bool pos_load(rb_pos_t *r)
+{
+    nvs_handle_t h;
+    esp_err_t e = nvs_open(RB_NVS_NS, NVS_READONLY, &h);
+    if (e != ESP_OK) return false;   /* namespace absent: no stored position */
+    size_t len = sizeof(*r);
+    e = nvs_get_blob(h, RB_NVS_KEY, r, &len);
+    nvs_close(h);
+    if (e == ESP_ERR_NVS_NOT_FOUND) return false;
+    if (e != ESP_OK || len != sizeof(*r) || !pos_valid(r)) {
+        ESP_LOGW(TAG, "stored base position invalid (err %d, len %u): erased, will survey", (int)e, (unsigned)len);
+        pos_erase();
+        return false;
     }
-    /* always fix at the mean (also after "valid"): one deterministic end state, MODE=2 */
-    if (!write_fixed_from_svin()) { snprintf(s_reason, sizeof(s_reason), "receiver rejected the fixed position"); return false; }
+    return true;
+}
+
+/** Store the position in NVS (commit + read-back compare). Return true on success. */
+static bool pos_store(const rb_pos_t *r)
+{
+    nvs_handle_t h;
+    esp_err_t e = nvs_open(RB_NVS_NS, NVS_READWRITE, &h);
+    if (e == ESP_OK) { e = nvs_set_blob(h, RB_NVS_KEY, r, sizeof(*r)); if (e == ESP_OK) e = nvs_commit(h); nvs_close(h); }
+    if (e != ESP_OK) { ESP_LOGE(TAG, "storing base position failed: err %d", (int)e); return false; }
+    rb_pos_t back;
+    if (!pos_load(&back) || memcmp(&back, r, sizeof(*r)) != 0) { ESP_LOGE(TAG, "stored base position read-back differs"); return false; }
+    return true;
+}
+
+/** Verify the fixed mode just written (s_fix_keys): VALGET read-back, NAV-SVIN active=0, RTCM 1005 equal to s_fix_xyz (+-1 x 0.1 mm). */
+static bool verify_fixed(void)
+{
     pump_for(300);
     int bad = verify_keys(s_fix_keys, 9);
     if (bad) { snprintf(s_reason, sizeof(s_reason), "%d fixed-mode key(s) differ on read-back", bad); return false; }
-    /* NAV-SVIN must report active=0, RTCM 1005 must carry the written position (+-1 unit of 0.1 mm) */
     uint32_t svin_seen = s_rx.svin_seq, r_seen = s_rx.r1005_seq;
     bool svin_off = false;
     int64_t t0 = now_ms();
@@ -699,6 +745,64 @@ static bool step_survey_end(void)
     }
     snprintf(s_reason, sizeof(s_reason), "no matching RTCM 1005 within %d ms", RB_PHASE_TIMEOUT_MS);
     return false;
+}
+
+/** Step e/f (stored): fix the base at the position stored in NVS and verify the fixed mode. */
+static bool step_fixed_stored(const rb_pos_t *r)
+{
+    ESP_LOGI(TAG, "using stored base position (accuracy %lu.%04lu m)", (unsigned long)(r->acc_01mm / 10000), (unsigned long)(r->acc_01mm % 10000));
+    int8_t hp[3] = {(int8_t)r->hp_01mm[0], (int8_t)r->hp_01mm[1], (int8_t)r->hp_01mm[2]};
+    if (!write_fixed(r->xyz_cm, hp, r->acc_01mm)) { snprintf(s_reason, sizeof(s_reason), "receiver rejected the stored fixed position"); return false; }
+    return verify_fixed();
+}
+
+/** Store the last survey result (s_surv_*, s_fix_acc) in NVS and log it. */
+static void store_surveyed(void)
+{
+    rb_pos_t r = {RB_POS_MAGIC, RB_POS_VERSION, {s_surv_cm[0], s_surv_cm[1], s_surv_cm[2]},
+                  {s_surv_hp[0], s_surv_hp[1], s_surv_hp[2]}, s_fix_acc};
+    if (pos_store(&r)) ESP_LOGI(TAG, "base position stored (accuracy %lu.%04lu m)", (unsigned long)(s_fix_acc / 10000), (unsigned long)(s_fix_acc % 10000));
+}
+
+/** Step f: wait for survey end (valid, or active and dur >= max time), fix the base at the mean and verify the fixed mode. */
+static bool step_survey_end(void)
+{
+    ESP_LOGI(TAG, "survey-in: until valid (<= %lu x0.1mm) or %lu s of observations", (unsigned long)RTK_SVIN_ACC_LIMIT_01MM, (unsigned long)RB_SVIN_MAX_S);
+    const uint32_t epoch_ms = table_value("CFG_RATE_MEAS", 1000) * table_value("CFG_RATE_NAV", 1);
+    int64_t started = now_ms(), last_log = 0;
+    for (;;) {
+        uint32_t seen = s_rx.svin_seq;
+        int64_t end = now_ms() + 3000;
+        while (now_ms() < end && s_rx.svin_seq == seen) pump(20);
+        if (s_rx.svin_seq == seen) { snprintf(s_reason, sizeof(s_reason), "no NAV-SVIN message for 3 s"); return false; }
+        uint32_t dur, acc, obs; uint8_t valid, active;
+        svin_fields(&dur, &acc, &obs, &valid, &active);
+        int64_t now = now_ms();
+        if (now - last_log >= 5000) {
+            ESP_LOGI(TAG, "NAV-SVIN dur=%lu s obs=%lu meanAcc=%lu.%04lu m active=%u valid=%u", (unsigned long)dur, (unsigned long)obs,
+                     (unsigned long)(acc / 10000), (unsigned long)(acc % 10000), active, valid);
+            last_log = now;
+        }
+        if (valid) { ESP_LOGI(TAG, "survey valid after %lu s", (unsigned long)dur); break; }
+        /* time limit counts only epochs with a position observation (cold start: none for ~30 s, run 093345Z) */
+        uint32_t obs_s = (uint32_t)(((uint64_t)obs * epoch_ms) / 1000u);
+        if (active && obs_s >= RB_SVIN_MAX_S) {
+            ESP_LOGI(TAG, "survey time limit reached (%lu s with observations, %lu s total, %lu observations, meanAcc %lu.%04lu m)",
+                     (unsigned long)obs_s, (unsigned long)dur, (unsigned long)obs, (unsigned long)(acc / 10000), (unsigned long)(acc % 10000));
+            break;
+        }
+        if ((!active || obs == 0) && (now - started) > (int64_t)RTK_SVIN_START_TIMEOUT_S * 1000) {
+            snprintf(s_reason, sizeof(s_reason), "survey inactive or no observations after %d s (no fix?)", RTK_SVIN_START_TIMEOUT_S); return false;
+        }
+    }
+    /* always fix at the mean (also after "valid"): one deterministic end state, MODE=2 */
+    {
+        const uint8_t *p = s_rx.svin;
+        memcpy(&s_surv_cm[0], p + 12, 4); memcpy(&s_surv_cm[1], p + 16, 4); memcpy(&s_surv_cm[2], p + 20, 4);
+        for (int i = 0; i < 3; i++) s_surv_hp[i] = (int8_t)p[24 + i];
+    }
+    if (!write_fixed_from_svin()) { snprintf(s_reason, sizeof(s_reason), "receiver rejected the fixed position"); return false; }
+    return verify_fixed();
 }
 
 /* ---------------------------------------------------------------- run state */
@@ -843,12 +947,18 @@ static void run_session(void)
         t = now_ms(); if (!step_result("c", step_config(), t)) { s_force_reset = true; return; }
         t = now_ms(); if (!step_result("d", step_verify_cfg(), t)) { s_force_reset = true; return; }
     }
-    t = now_ms(); if (!step_result("e", step_survey_start(), t)) { s_force_reset = true; return; }
-    t = now_ms(); if (!step_result("f", step_survey_end(), t)) return;
+    rb_pos_t stored;
+    if (pos_load(&stored)) {
+        t = now_ms(); if (!step_result("f", step_fixed_stored(&stored), t)) return;   /* no survey */
+    } else {
+        t = now_ms(); if (!step_result("e", step_survey_start(), t)) { s_force_reset = true; return; }
+        t = now_ms(); if (!step_result("f", step_survey_end(), t)) return;
+        store_surveyed();
+    }
     s_ready = true;
-    ESP_LOGI(TAG, "BASE READY ECEF [0.1 mm] X=%lld Y=%lld Z=%lld, accuracy %lu.%04lu m, %lld ms since session start",
+    ESP_LOGI(TAG, "BASE READY ECEF [0.1 mm] X=%lld Y=%lld Z=%lld, accuracy %lu.%04lu m, %lld ms since session start, %lld ms since boot",
              (long long)s_fix_xyz[0], (long long)s_fix_xyz[1], (long long)s_fix_xyz[2], (unsigned long)(s_fix_acc / 10000),
-             (unsigned long)(s_fix_acc % 10000), (long long)(now_ms() - t_sess));
+             (unsigned long)(s_fix_acc % 10000), (long long)(now_ms() - t_sess), (long long)now_ms());
     if (s_kick_ms) { ESP_LOGI(TAG, "TEST kick -> BASE READY %lld ms", (long long)(now_ms() - s_kick_ms)); s_kick_ms = 0; }
     test_kick();
     ESP_LOGI(TAG, "step g: monitoring, stats every %d s", CONFIG_ADUM_RTK_BASE_STATS_S);
