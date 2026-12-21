@@ -54,11 +54,11 @@ Weather today: cloudy/rainy (owner). Not evaluated as a cause.
 - Link chain base -> ESP-NOW -> robot -> rover UART1 verified end to end (frames, TX probe replies, RTCM content, diffSoln after fresh boot).
 - Rover config unchanged vs 2026-12-20; not modified persistently.
 - Firmware not the cause of zero satellites: same state with uartstream (nothing sent) after power-up.
-- Change between 10:50 (bench 3D fix, 20-22 SV, ANTSTAT 0,0) and 10:58 (outdoors, 0 SV): rover signal reception collapsed and ANTSTAT changed 0,0 -> 1,0. Cause not determined.
+- Change between 10:50 (bench 3D fix, 20-22 SV, ANTSTAT 0,0) and 10:58 (outdoors, 0 SV): rover signal reception collapsed and ANTSTAT changed 0,0 -> 1,0 (open circuit). Cause: old antenna / cable / connector (see Resolution).
 
 ## Open / not verified
 
-- ANTSTAT field meaning: not documented in local Unicore docs (UFirebird II protocol spec R1.1, UM621 manual searched). "Antenna fault signature" is an empirical label from 2026-12-20 (fixme `um626n/docs/UM626N_reference.md` §12), not a documented one.
+- ANTSTAT field meaning: from the UFirebird I spec (see Resolution); not yet confirmed against the UFirebird II spec, which is not in the local docs.
 - Longer acquisition after the cold reset (> 2.5 min) not checked.
 - One unexplained switch from NMEA back to UBX-only output (normally needs a power cycle); owner asked whether he power cycled, unanswered. Owner power cycle vs rover restart not verified.
 - X20P base antenna at window vs outside: not compared.
