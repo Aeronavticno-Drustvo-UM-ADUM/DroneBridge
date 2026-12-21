@@ -46,4 +46,18 @@ menu "ADUM RTK rover output"
         range 200 60000
         depends on ADUM_RTK_ROVER_TELEM
 
+    config ADUM_RTK_ROVER_TX_PROBE
+        bool "Periodically send a deliberately invalid NMEA command to prove ESP TX reaches the rover RX"
+        default y
+        depends on ADUM_RTK_ROVER
+        help
+            Sends "$CFGNMEA*00" (wrong checksum, changes nothing; UM626N answers $Fail,1*cs) 5 s after start and
+            then every ADUM_RTK_ROVER_TX_PROBE_S seconds, between RTCM frames. Replies are counted (telemetry RT line).
+
+    config ADUM_RTK_ROVER_TX_PROBE_S
+        int "TX probe interval [s]"
+        default 30
+        range 5 3600
+        depends on ADUM_RTK_ROVER_TX_PROBE
+
 endmenu

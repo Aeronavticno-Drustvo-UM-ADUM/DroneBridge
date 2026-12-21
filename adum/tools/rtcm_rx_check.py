@@ -8,7 +8,7 @@
 Usage: uv run adum/tools/rtcm_rx_check.py <node|port> [--duration 15] [--out dir]
   node  name from adum/nodes/nodes.toml (e.g. robot); port = a device path.
 Prints per RTCM type: count, rate/s, CRC fails; incomplete / out-of-order fragment sets; other MAVLink msgids; bytes/s;
-largest gap between complete RTCM frames. Writes summary.json (default dir adum/results/rtcm_espnow/<UTC>/).
+largest gap between complete RTCM frames. Writes summary.json, rtcm.bin (CRC-valid frames) (default dir adum/results/rtcm_espnow/<UTC>/).
 """
 import argparse
 import json
@@ -52,6 +52,7 @@ def main():
     last_seq, last_frag = None, -1
     times, gaps_max, t_prev, gap_at = [], 0.0, None, 0.0
     rtcm_log = []
+    raw = bytearray()   # CRC-valid reassembled RTCM3 frames, concatenated (for pyrtcm decoding)
     t0 = time.monotonic()
     while time.monotonic() - t0 < a.duration:
         data = ser.read(4096)
@@ -85,6 +86,8 @@ def main():
                 continue
             cnt[typ] += 1
             crc_fail[typ] += 0 if ok else 1
+            if ok:
+                raw += msg
             rtcm_log.append((round(now, 3), typ, len(msg), ok))
             if t_prev is not None and now - t_prev > gaps_max:
                 gaps_max, gap_at = now - t_prev, t_prev
@@ -104,6 +107,7 @@ def main():
                "max_gap_s": gaps_max, "max_gap_at_s": gap_at, "other_msgids": dict(other)}
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     (out / "rtcm_frames.json").write_text(json.dumps(rtcm_log))
+    (out / "rtcm.bin").write_bytes(raw)
     print(f"summary: {out}/summary.json")
 
 

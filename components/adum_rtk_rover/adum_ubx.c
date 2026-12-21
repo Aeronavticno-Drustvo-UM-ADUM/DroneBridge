@@ -12,6 +12,7 @@ static void decode(const uint8_t *p, ubx_pvt_t *o)
     o->itow_ms = u4(p + 0);
     o->fix_type = p[20];
     o->fix_ok = p[21] & 1;
+    o->diff_soln = (p[21] >> 1) & 1;
     o->carr_soln = (p[21] >> 6) & 3;
     o->num_sv = p[23];
     o->lon_e7 = (int32_t)u4(p + 24);

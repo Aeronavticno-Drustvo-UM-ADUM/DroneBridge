@@ -19,6 +19,8 @@
 extern uint8_t db_get_mav_sys_id(void);
 extern uint8_t db_get_mav_comp_id(void);
 extern void db_send_to_all_radio_clients(uint8_t data[], uint16_t data_length);
+#include "../../main/db_esp32_control.h"   /* db_esp_signal_quality_t */
+extern db_esp_signal_quality_t db_esp_signal_quality;   /* main/globals.h; read-only here */
 extern QueueHandle_t db_espnow_send_queue;   /* radio TX queue (main/db_esp_now.c): checked so telemetry never blocks */
 #endif
 
@@ -49,6 +51,12 @@ static uint32_t s_rx_total;                              /* rover bytes since bo
 static struct { uint16_t type; uint32_t last_ms; } s_age[RV_TELEM_TYPES];   /* per RTCM type: last frame written */
 static uint32_t s_last_frame_ms, s_gap_max_ms;           /* gap between consecutive RTCM frames out */
 static uint32_t s_tot_q_full, s_tx_skip, s_tx_skip_total;
+
+/* TX probe: invalid-checksum NMEA command; any "$...Fail/FAIL/$OK" text line from the rover proves TX->rover RX works. */
+static uint32_t s_probe_tx, s_probe_rep;
+static char s_probe_last[21];
+static char s_ln[80];
+static uint8_t s_ln_n;
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -91,6 +99,40 @@ static void emit(const uint8_t *f, uint16_t n)
     }
 }
 
+/** Scan rover output bytes for NMEA-style text lines; count probe replies ($Fail / $FAIL / $OK). */
+static void line_feed(uint8_t b)
+{
+    if (b == '\n' || b == '\r') {
+        if (s_ln_n > 1 && s_ln[0] == '$') {
+            s_ln[s_ln_n] = 0;
+            if (strstr(s_ln, "Fail") || strstr(s_ln, "FAIL") || strstr(s_ln, "$OK")) {
+                s_probe_rep++;
+                memset(s_probe_last, 0, sizeof(s_probe_last));
+                memcpy(s_probe_last, s_ln, s_ln_n < sizeof(s_probe_last) - 1 ? s_ln_n : sizeof(s_probe_last) - 1);
+                ESP_LOGI(TAG, "probe reply #%lu: %s", (unsigned long)s_probe_rep, s_ln);
+            }
+        }
+        s_ln_n = 0;
+    } else if (b < 0x20 || b > 0x7E || s_ln_n >= sizeof(s_ln) - 1 || (s_ln_n == 0 && b != '$')) {
+        s_ln_n = 0;                                      /* binary / overlong / not a "$" line: resync */
+    } else {
+        s_ln[s_ln_n++] = (char)b;
+    }
+}
+
+#if CONFIG_ADUM_RTK_ROVER_TX_PROBE
+static void probe_send(void)
+{
+    static const char cmd[] = "$CFGNMEA*00\r\n";
+    size_t free_b = 0;
+    if (uart_get_tx_buffer_free_size(RV_UART, &free_b) != ESP_OK || free_b < sizeof(cmd) - 1) return;
+    if (uart_write_bytes(RV_UART, cmd, sizeof(cmd) - 1) == (int)(sizeof(cmd) - 1)) {
+        s_probe_tx++;
+        ESP_LOGI(TAG, "probe sent #%lu (replies so far %lu)", (unsigned long)s_probe_tx, (unsigned long)s_probe_rep);
+    }
+}
+#endif
+
 /** Decode one queued MAVLink frame and feed GPS_RTCM_DATA to the reassembler. */
 static void handle(const rv_item_t *it)
 {
@@ -113,7 +155,7 @@ static void handle(const rv_item_t *it)
 }
 
 #if CONFIG_ADUM_RTK_ROVER_TELEM
-/* Robot telemetry as MAVLink STATUSTEXT lines (<= 50 chars, fixed prefixes RV/RP/RA/RL) sent over the radio. */
+/* Robot telemetry as MAVLink STATUSTEXT lines (<= 50 chars, fixed prefixes RV/RP/RA/RL/RT) sent over the radio. */
 static uint32_t s_tl_frames, s_tl_crc, s_tl_inc, s_tl_stale, s_tl_uart, s_tl_q;   /* snapshots of cumulative counters */
 
 static void send_line(const char *txt)
@@ -139,8 +181,8 @@ static void telemetry(uint32_t now, uint32_t dt_ms)
         send_line(l);
     } else {
         const ubx_pvt_t *p = &s_pvt;
-        snprintf(l, sizeof(l), "RV %s %s sv%u h%.3f v%.3f p%.1f a%.1f %luHz", p->fix_type < 6 ? fixn[p->fix_type] : "??",
-                 p->carr_soln < 3 ? carn[p->carr_soln] : "??", p->num_sv, p->h_acc_mm / 1000.0, p->v_acc_mm / 1000.0,
+        snprintf(l, sizeof(l), "RV %s %s d%u sv%u h%.3f v%.3f p%.1f a%.1f %luHz", p->fix_type < 6 ? fixn[p->fix_type] : "??",
+                 p->carr_soln < 3 ? carn[p->carr_soln] : "??", p->diff_soln, p->num_sv, p->h_acc_mm / 1000.0, p->v_acc_mm / 1000.0,
                  p->pdop_e2 / 100.0, (now - s_pvt_ms) / 1000.0 > 99.9 ? 99.9 : (now - s_pvt_ms) / 1000.0,
                  (unsigned long)((s_pvt_n * 1000ULL + dt_ms / 2) / (dt_ms ? dt_ms : 1)));
         send_line(l);
@@ -166,10 +208,17 @@ static void telemetry(uint32_t now, uint32_t dt_ms)
         strcpy(ra + o, tok); o += strlen(tok);
     }
     if (nt) send_line(ra);
-    snprintf(l, sizeof(l), "RL f%lu c%lu i%lu s%lu u%lu q%lu g%.1f up%lu", (unsigned long)(s_tot_frames - s_tl_frames),
-             (unsigned long)(s_tot_crc - s_tl_crc), (unsigned long)(s_rr.incomplete - s_tl_inc),
-             (unsigned long)(s_rr.stale - s_tl_stale), (unsigned long)(s_tot_uart_full - s_tl_uart),
-             (unsigned long)(s_tot_q_full - s_tl_q), s_gap_max_ms / 1000.0, (unsigned long)(now / 1000));
+    {
+        const db_esp_signal_quality_t *q = &db_esp_signal_quality;
+        snprintf(l, sizeof(l), "RL f%lu c%lu i%lu s%lu u%lu q%lu g%.1f ra%d rg%d l%u", (unsigned long)(s_tot_frames - s_tl_frames),
+                 (unsigned long)(s_tot_crc - s_tl_crc), (unsigned long)(s_rr.incomplete - s_tl_inc),
+                 (unsigned long)(s_rr.stale - s_tl_stale), (unsigned long)(s_tot_uart_full - s_tl_uart),
+                 (unsigned long)(s_tot_q_full - s_tl_q), s_gap_max_ms / 1000.0, (int)q->air_rssi, (int)q->gnd_rssi,
+                 (unsigned)q->gnd_rx_packets_lost);
+        send_line(l);
+    }
+    snprintf(l, sizeof(l), "RT tx%lu rep%lu last:%s up%lu", (unsigned long)s_probe_tx, (unsigned long)s_probe_rep,
+             s_probe_last[0] ? s_probe_last : "-", (unsigned long)(now / 1000));
     send_line(l);
     s_tl_frames = s_tot_frames; s_tl_crc = s_tot_crc; s_tl_inc = s_rr.incomplete; s_tl_stale = s_rr.stale;
     s_tl_uart = s_tot_uart_full; s_tl_q = s_tot_q_full; s_gap_max_ms = 0;
@@ -205,6 +254,7 @@ static void rover_task(void *arg)
     (void)arg;
     uint32_t t_stats = now_ms();
     uint32_t t_tel = t_stats;
+    uint32_t t_probe = t_stats, probe_wait = 5000;   /* first probe 5 s after start */
     rv_item_t it;
     uint8_t rxb[64];
     for (;;) {
@@ -214,11 +264,15 @@ static void rover_task(void *arg)
             s_rx_bytes += r; s_rx_total += r;
             for (int i = 0; i < r; i++) {
                 ubx_pvt_t pv;
+                line_feed(rxb[i]);
                 if (ubx_feed(&s_ubx, rxb[i], &pv) == UBX_PVT) { s_pvt = pv; s_have_pvt = true; s_pvt_ms = now_ms(); s_pvt_n++; }
             }
         }
         rr_tick(&s_rr, now_ms());
         uint32_t t = now_ms();
+#if CONFIG_ADUM_RTK_ROVER_TX_PROBE
+        if (t - t_probe >= probe_wait) { probe_send(); t_probe = t; probe_wait = CONFIG_ADUM_RTK_ROVER_TX_PROBE_S * 1000u; }
+#endif
 #if CONFIG_ADUM_RTK_ROVER_TELEM
         if (t - t_tel >= CONFIG_ADUM_RTK_ROVER_TELEM_MS) { telemetry(t, t - t_tel); t_tel = t; }
 #endif

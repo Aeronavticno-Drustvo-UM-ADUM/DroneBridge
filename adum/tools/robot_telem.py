@@ -7,11 +7,12 @@
 
 Usage: uv run adum/tools/robot_telem.py [node|port, default base] [--duration s] [--out dir]
 The base writes everything it receives over the radio to its USB-Serial/JTAG port, mixed with its ESP log text.
-This tool extracts MAVLink 2 STATUSTEXT (msgid 253, CRC_EXTRA 83) lines with prefix RV/RP/RA/RL (robot) and the
+This tool extracts MAVLink 2 STATUSTEXT (msgid 253, CRC_EXTRA 83) lines with prefix RV/RP/RA/RL/RT (robot) and the
 ESP log lines with tag rtk_base (base status); everything else is ignored. GPS_RTCM_DATA (233) is skipped.
 Port opened with DTR/RTS low (no C3 reset), see usb_log.py. Output: stdout (one line per update),
 <out>/raw.bin, telemetry.jsonl, base.log, summary.json. Default out: adum/results/rtk_rover/telem_<UTC>/.
-Robot lines: RV fix/carrier/sv/hAcc/vAcc/pDOP/PVT age/PVT Hz; RP lat/lon/hMSL; RA age [s] per RTCM type; RL link counters.
+Robot lines: RV fix/carrier/diffSoln/sv/hAcc/vAcc/pDOP/PVT age/PVT Hz; RP lat/lon/hMSL; RA age [s] per RTCM type; RL link counters + RSSI (ra air, rg gnd [dBm], l gnd rx lost);
+RT UART TX probe (tx sent, rep replies, last reply text) + uptime.
 """
 import argparse
 import json
@@ -28,7 +29,7 @@ from usb_log import ANSI, LINE, resolve_port  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 STATUSTEXT, CRC_EXTRA = 253, 83
-PREFIXES = ("RV", "RP", "RA", "RL")
+PREFIXES = ("RV", "RP", "RA", "RL", "RT")
 WARN_S = 5.0
 BASE_TAG = re.compile(r"^[IWEDV] \(\d+\) rtk_base: ")
 
@@ -85,17 +86,29 @@ def parse_line(t: str) -> dict:
             if p[1] == "none":
                 d["rx_bytes"] = int(p[2][3:])
             else:
-                d.update(fix=p[1], carr=p[2], sv=int(p[3][2:]), h_acc_m=float(p[4][1:]), v_acc_m=float(p[5][1:]),
-                         pdop=float(p[6][1:]), pvt_age_s=float(p[7][1:]), pvt_hz=int(p[8][:-2]))
+                o = 3
+                if re.match(r"d\d$", p[3]):
+                    d["diff_soln"] = int(p[3][1:])
+                    o = 4
+                d.update(fix=p[1], carr=p[2], sv=int(p[o][2:]), h_acc_m=float(p[o + 1][1:]), v_acc_m=float(p[o + 2][1:]),
+                         pdop=float(p[o + 3][1:]), pvt_age_s=float(p[o + 4][1:]), pvt_hz=int(p[o + 5][:-2]))
         elif p[0] == "RP":
             d.update(lat_deg=float(p[1]), lon_deg=float(p[2]), hmsl_m=float(p[3]))
         elif p[0] == "RA":
             d["age_s"] = {k: (None if v == ">99" else float(v)) for k, v in (x.split(":") for x in p[1:])}
+        elif p[0] == "RT":
+            for x in p[1:]:
+                if x.startswith("last:"):
+                    d["probe_last"] = x[5:]
+                else:
+                    m = re.match(r"([a-z]+)(\d+)$", x)
+                    d[{"tx": "probe_tx", "rep": "probe_rep", "up": "uptime_s"}[m.group(1)]] = int(m.group(2))
         elif p[0] == "RL":
             for x in p[1:]:
-                m = re.match(r"([a-z]+)([\d.]+)$", x)
+                m = re.match(r"([a-z]+)(-?[\d.]+)$", x)
                 d[{"f": "frames", "c": "crc_fail", "i": "incomplete", "s": "stale", "u": "uart_full", "q": "q_full",
-                   "g": "max_gap_s", "up": "uptime_s"}[m.group(1)]] = float(m.group(2)) if "." in m.group(2) else int(m.group(2))
+                   "g": "max_gap_s", "up": "uptime_s", "ra": "rssi_air_dbm", "rg": "rssi_gnd_dbm",
+                   "l": "gnd_rx_lost"}[m.group(1)]] = float(m.group(2)) if "." in m.group(2) else int(m.group(2))
     except (IndexError, ValueError, KeyError, AttributeError):
         d["parse_error"] = True
     return d
@@ -172,7 +185,11 @@ def main() -> None:
             max_gap = max(max_gap, time.monotonic() - last_rx)   # includes outage at the end
         summary = {"port": s.port, "duration_s": round(dur, 1), "robot_lines": counts, "other_statustext": other_statustext,
                    "base_lines": base_lines, "robot_sysids": sorted(sysids), "raw_bytes": raw.tell(),
-                   "max_telemetry_gap_s": round(max_gap, 1) if last_rx is not None else None, "last": last}
+                   "max_telemetry_gap_s": round(max_gap, 1) if last_rx is not None else None,
+                   "probe_replies": last.get("RT", {}).get("probe_rep"), "probe_sent": last.get("RT", {}).get("probe_tx"),
+                   "probe_last": last.get("RT", {}).get("probe_last"),
+                   "rssi_air_dbm": last.get("RL", {}).get("rssi_air_dbm"), "rssi_gnd_dbm": last.get("RL", {}).get("rssi_gnd_dbm"),
+                   "last": last}
         (out / "summary.json").write_text(json.dumps(summary, indent=1))
         print(f"done {dur:.0f} s: robot lines {sum(counts.values())} (max gap {summary['max_telemetry_gap_s']} s), "
               f"base lines {base_lines}, summary {out / 'summary.json'}", flush=True)

@@ -9,6 +9,7 @@ typedef struct {
     uint32_t itow_ms;
     uint8_t fix_type;       /* 0 none, 1 DR, 2 2D, 3 3D, 4 GNSS+DR, 5 time only */
     bool fix_ok;            /* flags bit0 gnssFixOK */
+    uint8_t diff_soln;      /* flags bit1 diffSoln */
     uint8_t carr_soln;      /* flags bits 6-7: 0 none, 1 float, 2 fixed */
     uint8_t num_sv;
     int32_t lon_e7, lat_e7; /* 1e-7 deg */
