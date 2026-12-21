@@ -640,7 +640,8 @@ static bool write_fixed_from_svin(void)
 /** Step f: wait for survey end (valid, or active and dur >= max time), fix the base at the mean and verify the fixed mode. */
 static bool step_survey_end(void)
 {
-    ESP_LOGI(TAG, "survey-in: until valid (<= %lu x0.1mm) or %lu s", (unsigned long)RTK_SVIN_ACC_LIMIT_01MM, (unsigned long)RB_SVIN_MAX_S);
+    ESP_LOGI(TAG, "survey-in: until valid (<= %lu x0.1mm) or %lu s of observations", (unsigned long)RTK_SVIN_ACC_LIMIT_01MM, (unsigned long)RB_SVIN_MAX_S);
+    const uint32_t epoch_ms = table_value("CFG_RATE_MEAS", 1000) * table_value("CFG_RATE_NAV", 1);
     int64_t started = now_ms(), last_log = 0;
     for (;;) {
         uint32_t seen = s_rx.svin_seq;
@@ -656,9 +657,13 @@ static bool step_survey_end(void)
             last_log = now;
         }
         if (valid) { ESP_LOGI(TAG, "survey valid after %lu s", (unsigned long)dur); break; }
-        if (active && dur >= RB_SVIN_MAX_S && obs < RB_SVIN_MAX_S / 2) {   /* mean not usable yet (no fix after the reset): wait */
-            if (now - last_log < 1000) ESP_LOGW(TAG, "survey time reached but only %lu observations: waiting", (unsigned long)obs);
-        } else if (active && dur >= RB_SVIN_MAX_S) { ESP_LOGI(TAG, "survey time limit reached (%lu s, %lu observations)", (unsigned long)dur, (unsigned long)obs); break; }
+        /* time limit counts only epochs with a position observation (cold start: none for ~30 s, run 093345Z) */
+        uint32_t obs_s = (uint32_t)(((uint64_t)obs * epoch_ms) / 1000u);
+        if (active && obs_s >= RB_SVIN_MAX_S) {
+            ESP_LOGI(TAG, "survey time limit reached (%lu s with observations, %lu s total, %lu observations)",
+                     (unsigned long)obs_s, (unsigned long)dur, (unsigned long)obs);
+            break;
+        }
         if ((!active || obs == 0) && (now - started) > (int64_t)RTK_SVIN_START_TIMEOUT_S * 1000) {
             snprintf(s_reason, sizeof(s_reason), "survey inactive or no observations after %d s (no fix?)", RTK_SVIN_START_TIMEOUT_S); return false;
         }
