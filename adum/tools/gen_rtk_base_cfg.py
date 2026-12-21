@@ -25,7 +25,7 @@ from pyubx2 import UBX_CONFIG_DATABASE as DB  # noqa: E402
 # keys used by survey_keys_fixed(): value comes from NAV-SVIN at run time, only ID/size are generated
 FIXED_KEYS = ["CFG_TMODE_POS_TYPE", "CFG_TMODE_ECEF_X", "CFG_TMODE_ECEF_X_HP", "CFG_TMODE_ECEF_Y",
               "CFG_TMODE_ECEF_Y_HP", "CFG_TMODE_ECEF_Z", "CFG_TMODE_ECEF_Z_HP", "CFG_TMODE_FIXED_POS_ACC",
-              "CFG_TMODE_MODE"]
+              "CFG_TMODE_MODE", "CFG_UART2_BAUDRATE"]
 
 
 def key_info(name: str) -> tuple[int, int]:

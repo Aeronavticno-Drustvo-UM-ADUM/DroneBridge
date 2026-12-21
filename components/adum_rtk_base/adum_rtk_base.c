@@ -53,6 +53,7 @@ typedef struct {
 } rb_interval_t;
 
 static rb_interval_t s_iv;                       /* counts since the last stats line */
+static uint32_t s_ok_ubx, s_ok_nmea, s_ok_rtcm;   /* valid frames since the last baud-search reset */
 static uint32_t s_err_ubx, s_err_rtcm, s_err_nmea, s_err_len; /* checksum / length errors, cumulative */
 
 /* ---------------------------------------------------------------- receiver state seen by the framer callback */
@@ -164,7 +165,7 @@ static void fr_push(uint8_t b)
             } else if (s_fr.n > 6 && s_fr.n == s_fr.need) {
                 uint8_t a = 0, c = 0;
                 for (uint16_t i = 2; i < s_fr.n - 2; i++) { a += s_fr.buf[i]; c += a; }
-                if (a == s_fr.buf[s_fr.n - 2] && c == s_fr.buf[s_fr.n - 1]) on_ubx(s_fr.buf, s_fr.n);
+                if (a == s_fr.buf[s_fr.n - 2] && c == s_fr.buf[s_fr.n - 1]) { s_ok_ubx++; on_ubx(s_fr.buf, s_fr.n); }
                 else s_err_ubx++;
                 s_fr.mode = FR_IDLE;
             }
@@ -179,6 +180,7 @@ static void fr_push(uint8_t b)
                 uint32_t crc = crc24q(s_fr.buf, s_fr.n - 3);
                 uint32_t rx = ((uint32_t)s_fr.buf[s_fr.n - 3] << 16) | (s_fr.buf[s_fr.n - 2] << 8) | s_fr.buf[s_fr.n - 1];
                 if (crc == rx) {
+                    s_ok_rtcm++;
                     if (s_fr.n >= 5) {
                         uint32_t type = (s_fr.buf[3] << 4) | (s_fr.buf[4] >> 4);
                         cnt_inc(s_iv.rtcm, type);
@@ -201,6 +203,7 @@ static void fr_push(uint8_t b)
                     char hex[3] = {(char)s_fr.buf[n - 4], (char)s_fr.buf[n - 3], 0};
                     ok = (strtoul(hex, NULL, 16) == x);
                 }
+                if (ok) s_ok_nmea++;
                 if (ok) cnt_inc(s_iv.nmea, ((uint32_t)s_fr.buf[3] << 16) | (s_fr.buf[4] << 8) | s_fr.buf[5]);
                 else s_err_nmea++;
                 s_fr.mode = FR_IDLE;
@@ -327,10 +330,10 @@ static int read_key_u8(uint32_t key_id)
 static char s_reason[112];       /* failure reason of the step that just failed */
 
 /** Log "step X OK/FAIL (reason, ms)" for a step that started at t0_ms; return ok. */
-static bool step_result(char step, bool ok, int64_t t0_ms)
+static bool step_result(const char *step, bool ok, int64_t t0_ms)
 {
-    if (ok) ESP_LOGI(TAG, "step %c OK (%lld ms)", step, (long long)(now_ms() - t0_ms));
-    else ESP_LOGE(TAG, "step %c FAIL (%s, %lld ms)", step, s_reason, (long long)(now_ms() - t0_ms));
+    if (ok) ESP_LOGI(TAG, "step %s OK (%lld ms)", step, (long long)(now_ms() - t0_ms));
+    else ESP_LOGE(TAG, "step %s FAIL (%s, %lld ms)", step, s_reason, (long long)(now_ms() - t0_ms));
     return ok;
 }
 
@@ -394,17 +397,96 @@ static uint32_t table_value(const char *name, uint32_t def)
 
 /* ---------------------------------------------------------------- sequence steps */
 
-/** Step a: poll MON-VER every second until the receiver answers; log SW/HW/extension strings. */
-static void step_mon_ver(void)
+/* ---------------------------------------------------------------- auto-baud */
+
+#define RB_BAUD_LISTEN_MS 1000   /* passive listening per baud [ms] */
+#define RB_BAUD_POLL_MS 300      /* extra listening after the MON-VER poll [ms] */
+#define RB_BAUD_HIT_FRAMES 2     /* valid frames needed for a hit */
+
+/** Candidate bauds in search order: 115200 (target), 38400 (receiver default), then the sweep. */
+static const uint32_t s_baud_list[] = {115200, 38400, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600};
+
+/** Count of valid frames (any protocol) seen since the counters were cleared. */
+static uint32_t valid_frames(void) { return s_ok_ubx + s_ok_nmea + s_ok_rtcm; }
+
+/** Try one baud: set it, listen, poll MON-VER, listen again. Return true on a hit; *kind names the evidence. */
+static bool baud_try(uint32_t bd, const char **kind)
 {
-    for (int attempt = 1;; attempt++) {
+    uart_set_baudrate(RB_UART, bd);
+    uart_flush_input(RB_UART);
+    s_fr.mode = FR_IDLE;
+    s_ok_ubx = s_ok_nmea = s_ok_rtcm = 0;
+    uint32_t ver0 = s_rx.ver_seq;
+    int64_t end = now_ms() + RB_BAUD_LISTEN_MS;
+    bool polled = false;
+    for (;;) {
+        pump(20);
+        if (s_rx.ver_seq != ver0) { *kind = "mon-ver"; return true; }
+        if (valid_frames() >= RB_BAUD_HIT_FRAMES) {
+            *kind = (s_ok_ubx >= s_ok_nmea && s_ok_ubx >= s_ok_rtcm) ? "ubx" : (s_ok_nmea >= s_ok_rtcm ? "nmea" : "rtcm");
+            return true;
+        }
+        if (now_ms() >= end) {
+            if (polled) return false;
+            polled = true;
+            ubx_send(0x0A, 0x04, NULL, 0);
+            end = now_ms() + RB_BAUD_POLL_MS;
+        }
+    }
+}
+
+/** Tell the receiver to use the target baud on UART2 (VALSET, RAM, no ACK expected), switch the ESP and confirm with MON-VER. */
+static bool baud_switch(uint32_t from_bd)
+{
+    const uint32_t target = CONFIG_ADUM_RTK_BASE_BAUD;
+    uint32_t id = RTK_KEY_UART2_BAUDRATE_ID;
+    uint8_t pl[12] = {0x00, 0x01, 0, 0, id & 0xFF, (id >> 8) & 0xFF, (id >> 16) & 0xFF, id >> 24,
+                      target & 0xFF, (target >> 8) & 0xFF, (target >> 16) & 0xFF, target >> 24};
+    ubx_send(0x06, 0x8A, pl, sizeof(pl));
+    uart_set_baudrate(RB_UART, target);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    uart_flush_input(RB_UART);
+    s_fr.mode = FR_IDLE;
+    for (int i = 0; i < 3; i++) {
+        uint32_t seen = s_rx.ver_seq;
+        ubx_send(0x0A, 0x04, NULL, 0);
+        int64_t end = now_ms() + 500;
+        while (now_ms() < end && s_rx.ver_seq == seen) pump(20);
+        if (s_rx.ver_seq != seen) { ESP_LOGI(TAG, "baud switched %lu -> %lu", (unsigned long)from_bd, (unsigned long)target); return true; }
+    }
+    ESP_LOGW(TAG, "baud switch %lu -> %lu not confirmed by MON-VER: searching again", (unsigned long)from_bd, (unsigned long)target);
+    return false;
+}
+
+/** Search the receiver baud (list order, repeated until found) and bring the link to the target baud. Blocks until done. */
+static void baud_search(void)
+{
+    int64_t t0 = now_ms();
+    for (unsigned pass = 1;; pass++) {
+        for (size_t i = 0; i < sizeof(s_baud_list) / sizeof(s_baud_list[0]); i++) {
+            const char *kind = "";
+            if (!baud_try(s_baud_list[i], &kind)) continue;
+            uint32_t bd = s_baud_list[i];
+            ESP_LOGI(TAG, "baud search: found %lu bd (hit: %s, %lld ms)", (unsigned long)bd, kind, (long long)(now_ms() - t0));
+            if (bd == CONFIG_ADUM_RTK_BASE_BAUD || baud_switch(bd)) return;
+        }
+        ESP_LOGW(TAG, "baud search: pass %u found nothing (%lld ms), repeating", pass, (long long)(now_ms() - t0));
+    }
+}
+
+/** Step a (second half): poll MON-VER (3 attempts, 1 s each); log SW/HW/extension strings. Return false if no reply. */
+static bool step_mon_ver(void)
+{
+    bool got = false;
+    for (int attempt = 1; attempt <= 3 && !got; attempt++) {
         uint32_t seen = s_rx.ver_seq;
         ubx_send(0x0A, 0x04, NULL, 0);
         int64_t end = now_ms() + 1000;
         while (now_ms() < end && s_rx.ver_seq == seen) pump(20);
-        if (s_rx.ver_seq != seen) break;
-        ESP_LOGW(TAG, "no MON-VER reply (attempt %d): wiring/baud?", attempt);
+        got = s_rx.ver_seq != seen;
+        if (!got) ESP_LOGW(TAG, "no MON-VER reply (attempt %d): wiring/baud?", attempt);
     }
+    if (!got) { snprintf(s_reason, sizeof(s_reason), "no MON-VER reply"); return false; }
     char sw[31] = {0}, hw[11] = {0};
     memcpy(sw, s_rx.ver, s_rx.ver_len >= 30 ? 30 : s_rx.ver_len);
     if (s_rx.ver_len >= 40) memcpy(hw, s_rx.ver + 30, 10);
@@ -415,6 +497,7 @@ static void step_mon_ver(void)
         memcpy(ext, s_rx.ver + o, 30);
         ESP_LOGI(TAG, "MON-VER ext: %s", ext);
     }
+    return true;
 }
 
 /** Step b: UBX-CFG-RST hot start, controlled software reset (no ACK); wait for MON-VER again (500 ms polls, 10 s). */
@@ -711,6 +794,24 @@ static bool s_ready;          /* BASE READY reached in this session */
 static bool s_force_reset;    /* next session must start with CFG-RST (fallback after a d/e failure) */
 static unsigned s_fails;      /* consecutive failed sessions */
 
+static int64_t s_kick_ms;     /* TEST: time of the last receiver baud kick, 0 = none pending */
+
+/** TEST ONLY: once per BASE READY (max 2) set the receiver UART2 baud to a wrong value; the ESP baud is not changed. */
+static void test_kick(void)
+{
+#if defined(CONFIG_ADUM_RTK_BASE_TEST_KICK_BAUD) && CONFIG_ADUM_RTK_BASE_TEST_KICK_BAUD > 0
+    static unsigned n_kick;
+    const uint32_t list[2] = {CONFIG_ADUM_RTK_BASE_TEST_KICK_BAUD, CONFIG_ADUM_RTK_BASE_TEST_KICK_BAUD_2};
+    if (n_kick >= 2 || list[n_kick] == 0) return;
+    uint32_t bd = list[n_kick++], id = RTK_KEY_UART2_BAUDRATE_ID;
+    uint8_t pl[12] = {0x00, 0x01, 0, 0, id & 0xFF, (id >> 8) & 0xFF, (id >> 16) & 0xFF, id >> 24,
+                      bd & 0xFF, (bd >> 8) & 0xFF, (bd >> 16) & 0xFF, bd >> 24};
+    ESP_LOGW(TAG, "TEST kick receiver to %lu bd", (unsigned long)bd);
+    s_kick_ms = now_ms();
+    ubx_send(0x06, 0x8A, pl, sizeof(pl));
+#endif
+}
+
 /** Full session a..g; returns when a restart is needed (any failure goes back to step a). */
 static void run_session(void)
 {
@@ -718,30 +819,33 @@ static void run_session(void)
     s_ready = false;
     uart_flush_input(RB_UART);
     s_fr.mode = FR_IDLE;
-    ESP_LOGI(TAG, "step a: MON-VER");
-    t = now_ms(); step_mon_ver(); step_result('a', true, t);
+    ESP_LOGI(TAG, "step a: baud search + MON-VER");
+    t = now_ms(); baud_search();
+    if (!step_result("a", step_mon_ver(), t)) return;
     bool need_cfg = true;
     if (s_force_reset || s_fails >= 2) {
         ESP_LOGW(TAG, "path: reset fallback (%s)", s_force_reset ? "d/e failed before" : "2nd failed session");
         s_force_reset = false;
-        t = now_ms(); if (!step_result('b', step_reset(), t)) return;
+        t = now_ms(); if (!step_result("b", step_reset(), t)) return;
         s_err_ubx = s_err_rtcm = s_err_nmea = s_err_len = 0;   /* count errors from the reset on */
     } else {
         t = now_ms();
         need_cfg = !step_verify_cfg_quiet();
         ESP_LOGI(TAG, "path: %s", need_cfg ? "config written" : "config already OK, no reset");
-        step_result('b', true, t);   /* b' = read-back of all keys */
+        step_result("b'", true, t);   /* b' = read-back of all keys, no reset */
     }
     if (need_cfg) {
-        t = now_ms(); if (!step_result('c', step_config(), t)) { s_force_reset = true; return; }
-        t = now_ms(); if (!step_result('d', step_verify_cfg(), t)) { s_force_reset = true; return; }
+        t = now_ms(); if (!step_result("c", step_config(), t)) { s_force_reset = true; return; }
+        t = now_ms(); if (!step_result("d", step_verify_cfg(), t)) { s_force_reset = true; return; }
     }
-    t = now_ms(); if (!step_result('e', step_survey_start(), t)) { s_force_reset = true; return; }
-    t = now_ms(); if (!step_result('f', step_survey_end(), t)) return;
+    t = now_ms(); if (!step_result("e", step_survey_start(), t)) { s_force_reset = true; return; }
+    t = now_ms(); if (!step_result("f", step_survey_end(), t)) return;
     s_ready = true;
     ESP_LOGI(TAG, "BASE READY ECEF [0.1 mm] X=%lld Y=%lld Z=%lld, accuracy %lu.%04lu m, %lld ms since session start",
              (long long)s_fix_xyz[0], (long long)s_fix_xyz[1], (long long)s_fix_xyz[2], (unsigned long)(s_fix_acc / 10000),
              (unsigned long)(s_fix_acc % 10000), (long long)(now_ms() - t_sess));
+    if (s_kick_ms) { ESP_LOGI(TAG, "TEST kick -> BASE READY %lld ms", (long long)(now_ms() - s_kick_ms)); s_kick_ms = 0; }
+    test_kick();
     ESP_LOGI(TAG, "step g: monitoring, stats every %d s", CONFIG_ADUM_RTK_BASE_STATS_S);
     run_monitor();
 }

@@ -40,4 +40,14 @@ menu "ADUM RTK base station"
         range 0 3600
         depends on ADUM_RTK_BASE
 
+    config ADUM_RTK_BASE_TEST_KICK_BAUD
+        int "TEST ONLY: after the first BASE READY set the receiver UART2 baud to this value (0 = off)"
+        default 0
+        depends on ADUM_RTK_BASE
+
+    config ADUM_RTK_BASE_TEST_KICK_BAUD_2
+        int "TEST ONLY: same, after the second BASE READY (0 = off)"
+        default 0
+        depends on ADUM_RTK_BASE
+
 endmenu
