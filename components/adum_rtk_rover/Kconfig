@@ -35,4 +35,15 @@ menu "ADUM RTK rover output"
         range 1 600
         depends on ADUM_RTK_ROVER
 
+    config ADUM_RTK_ROVER_TELEM
+        bool "Send robot telemetry (UBX-NAV-PVT summary, RTCM ages, link counters) as MAVLink STATUSTEXT over the radio"
+        default y
+        depends on ADUM_RTK_ROVER
+
+    config ADUM_RTK_ROVER_TELEM_MS
+        int "Telemetry interval [ms]"
+        default 2000
+        range 200 60000
+        depends on ADUM_RTK_ROVER_TELEM
+
 endmenu

@@ -12,12 +12,21 @@
 #include "common/common.h"   /* fastmavlink (components/fmav_c_lib_v2) */
 #include "adum_rtk_rover.h"
 #include "adum_rtcm_reasm.h"
+#include "adum_ubx.h"
+#if CONFIG_ADUM_RTK_ROVER_TELEM
+#include <stdio.h>
+#include <stdlib.h>
+extern uint8_t db_get_mav_sys_id(void);
+extern uint8_t db_get_mav_comp_id(void);
+extern void db_send_to_all_radio_clients(uint8_t data[], uint16_t data_length);
+extern QueueHandle_t db_espnow_send_queue;   /* radio TX queue (main/db_esp_now.c): checked so telemetry never blocks */
+#endif
 
 static const char *TAG = "rtk_rover";
 
 #define RV_UART UART_NUM_0
 #define RV_TX_BUF 2048
-#define RV_RX_BUF 256
+#define RV_RX_BUF 512
 #define RV_Q_LEN 16
 #define RV_FRAME_MAX 300          /* MAVLink 2 GPS_RTCM_DATA frame: 12 + 182 + 13 signature = 207 max */
 #define RV_TYPES 16
@@ -30,6 +39,16 @@ static struct { uint16_t type; uint32_t n; } s_types[RV_TYPES];   /* frames out 
 static uint32_t s_bytes_out, s_crc_fail, s_uart_full, s_rx_bytes, s_frames, s_mav_err;
 static uint32_t s_tot_frames, s_tot_crc, s_tot_uart_full, s_tot_inc, s_tot_stale;   /* cumulative this boot */
 static rr_t s_rr;
+static ubx_t s_ubx;
+static ubx_pvt_t s_pvt;
+static bool s_have_pvt;
+static uint32_t s_pvt_ms;                                /* receive time of the latest PVT */
+static uint32_t s_pvt_n;                                 /* PVT count since last telemetry */
+static uint32_t s_rx_total;                              /* rover bytes since boot */
+#define RV_TELEM_TYPES 8
+static struct { uint16_t type; uint32_t last_ms; } s_age[RV_TELEM_TYPES];   /* per RTCM type: last frame written */
+static uint32_t s_last_frame_ms, s_gap_max_ms;           /* gap between consecutive RTCM frames out */
+static uint32_t s_tot_q_full, s_tx_skip, s_tx_skip_total;
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -39,7 +58,7 @@ void adum_rtk_rover_on_gps_rtcm(const uint8_t *frame, uint16_t len)
     rv_item_t it;
     it.len = len;
     memcpy(it.buf, frame, len);
-    if (xQueueSend(s_q, &it, 0) != pdTRUE) s_q_full++;
+    if (xQueueSend(s_q, &it, 0) != pdTRUE) { s_q_full++; s_tot_q_full++; }
 }
 
 static void count_type(uint16_t t)
@@ -62,6 +81,14 @@ static void emit(const uint8_t *f, uint16_t n)
     if (uart_write_bytes(RV_UART, f, n) != (int)n) { s_uart_full++; s_tot_uart_full++; return; }
     s_frames++; s_tot_frames++; s_bytes_out += n;
     count_type(type);
+    uint32_t t = now_ms();
+    if (s_last_frame_ms && t - s_last_frame_ms > s_gap_max_ms) s_gap_max_ms = t - s_last_frame_ms;
+    s_last_frame_ms = t;
+    for (int i = 0, free_i = -1; i < RV_TELEM_TYPES; i++) {
+        if (s_age[i].last_ms && s_age[i].type == type) { s_age[i].last_ms = t; break; }
+        if (!s_age[i].last_ms && free_i < 0) free_i = i;
+        if (i == RV_TELEM_TYPES - 1 && free_i >= 0) { s_age[free_i].type = type; s_age[free_i].last_ms = t; }
+    }
 }
 
 /** Decode one queued MAVLink frame and feed GPS_RTCM_DATA to the reassembler. */
@@ -85,6 +112,70 @@ static void handle(const rv_item_t *it)
     s_mav_err++;
 }
 
+#if CONFIG_ADUM_RTK_ROVER_TELEM
+/* Robot telemetry as MAVLink STATUSTEXT lines (<= 50 chars, fixed prefixes RV/RP/RA/RL) sent over the radio. */
+static uint32_t s_tl_frames, s_tl_crc, s_tl_inc, s_tl_stale, s_tl_uart, s_tl_q;   /* snapshots of cumulative counters */
+
+static void send_line(const char *txt)
+{
+    static uint8_t buf[FASTMAVLINK_MSG_STATUSTEXT_FRAME_LEN_MAX];
+    static fmav_status_t st;
+    if (!db_espnow_send_queue || uxQueueSpacesAvailable(db_espnow_send_queue) < 2) { s_tx_skip++; s_tx_skip_total++; return; }
+    char t[51];
+    snprintf(t, sizeof(t), "%s", txt);
+    uint16_t n = fmav_msg_statustext_pack_to_frame_buf(buf, db_get_mav_sys_id(), db_get_mav_comp_id(), 6, t, 0, 0, &st);
+    db_send_to_all_radio_clients(buf, n);
+}
+
+static int cmp_u16(const void *a, const void *b) { return (int)*(const uint16_t *)a - (int)*(const uint16_t *)b; }
+
+static void telemetry(uint32_t now, uint32_t dt_ms)
+{
+    static const char *const fixn[] = {"NO", "DR", "2D", "3D", "GD", "TO"};
+    static const char *const carn[] = {"NONE", "FLT", "FIX"};
+    char l[64];
+    if (!s_have_pvt) {
+        snprintf(l, sizeof(l), "RV none rxB%lu", (unsigned long)s_rx_total);
+        send_line(l);
+    } else {
+        const ubx_pvt_t *p = &s_pvt;
+        snprintf(l, sizeof(l), "RV %s %s sv%u h%.3f v%.3f p%.1f a%.1f %luHz", p->fix_type < 6 ? fixn[p->fix_type] : "??",
+                 p->carr_soln < 3 ? carn[p->carr_soln] : "??", p->num_sv, p->h_acc_mm / 1000.0, p->v_acc_mm / 1000.0,
+                 p->pdop_e2 / 100.0, (now - s_pvt_ms) / 1000.0 > 99.9 ? 99.9 : (now - s_pvt_ms) / 1000.0,
+                 (unsigned long)((s_pvt_n * 1000ULL + dt_ms / 2) / (dt_ms ? dt_ms : 1)));
+        send_line(l);
+        if (p->fix_type >= 2) {
+            snprintf(l, sizeof(l), "RP %.7f %.7f %.2f", p->lat_e7 / 1e7, p->lon_e7 / 1e7, p->hmsl_mm / 1000.0);
+            send_line(l);
+        }
+    }
+    s_pvt_n = 0;
+    uint16_t ty[RV_TELEM_TYPES];
+    int nt = 0;
+    for (int i = 0; i < RV_TELEM_TYPES; i++) if (s_age[i].last_ms) ty[nt++] = s_age[i].type;
+    qsort(ty, nt, sizeof(ty[0]), cmp_u16);
+    char ra[64] = "RA";
+    size_t o = 2;
+    for (int k = 0; k < nt; k++) {
+        uint32_t last = 0;
+        for (int i = 0; i < RV_TELEM_TYPES; i++) if (s_age[i].last_ms && s_age[i].type == ty[k]) last = s_age[i].last_ms;
+        double age = (now - last) / 1000.0;
+        char tok[16];
+        if (age > 99.9) snprintf(tok, sizeof(tok), " %u:>99", ty[k]); else snprintf(tok, sizeof(tok), " %u:%.1f", ty[k], age);
+        if (o + strlen(tok) > 50) { send_line(ra); strcpy(ra, "RA"); o = 2; }
+        strcpy(ra + o, tok); o += strlen(tok);
+    }
+    if (nt) send_line(ra);
+    snprintf(l, sizeof(l), "RL f%lu c%lu i%lu s%lu u%lu q%lu g%.1f up%lu", (unsigned long)(s_tot_frames - s_tl_frames),
+             (unsigned long)(s_tot_crc - s_tl_crc), (unsigned long)(s_rr.incomplete - s_tl_inc),
+             (unsigned long)(s_rr.stale - s_tl_stale), (unsigned long)(s_tot_uart_full - s_tl_uart),
+             (unsigned long)(s_tot_q_full - s_tl_q), s_gap_max_ms / 1000.0, (unsigned long)(now / 1000));
+    send_line(l);
+    s_tl_frames = s_tot_frames; s_tl_crc = s_tot_crc; s_tl_inc = s_rr.incomplete; s_tl_stale = s_rr.stale;
+    s_tl_uart = s_tot_uart_full; s_tl_q = s_tot_q_full; s_gap_max_ms = 0;
+}
+#endif
+
 static void stats(uint32_t dt_ms)
 {
     char tl[RV_TYPES * 12 + 4] = "";
@@ -95,36 +186,49 @@ static void stats(uint32_t dt_ms)
     if (!o) strcpy(tl, " none");
     uint32_t inc = s_rr.incomplete, stale = s_rr.stale;
     ESP_LOGI(TAG, "frames %lu [type:n%s] %lu B/s | crc_fail %lu incomplete %lu stale %lu uart_full %lu q_full %lu mav_err %lu | rover rx %lu B"
-             " | tot frames %lu crc %lu inc %lu stale %lu uart_full %lu",
+             " | tot frames %lu crc %lu inc %lu stale %lu uart_full %lu | ubx ok %lu cks_fail %lu other %lu tx_skip %lu",
              (unsigned long)s_frames, tl, (unsigned long)(s_bytes_out * 1000ULL / (dt_ms ? dt_ms : 1)),
              (unsigned long)s_crc_fail, (unsigned long)(inc - s_tot_inc), (unsigned long)(stale - s_tot_stale),
              (unsigned long)s_uart_full, (unsigned long)s_q_full, (unsigned long)s_mav_err, (unsigned long)s_rx_bytes,
              (unsigned long)s_tot_frames, (unsigned long)s_tot_crc, (unsigned long)inc, (unsigned long)stale,
-             (unsigned long)s_tot_uart_full);
+             (unsigned long)s_tot_uart_full,
+             (unsigned long)s_ubx.frames, (unsigned long)s_ubx.cks_fail, (unsigned long)s_ubx.other_bytes,
+             (unsigned long)s_tx_skip_total);
     s_tot_inc = inc; s_tot_stale = stale;
     memset(s_types, 0, sizeof(s_types));
     s_bytes_out = s_crc_fail = s_uart_full = s_rx_bytes = s_frames = s_mav_err = 0;
-    s_q_full = 0;
+    s_q_full = 0; s_tx_skip = 0;
 }
 
 static void rover_task(void *arg)
 {
     (void)arg;
     uint32_t t_stats = now_ms();
+    uint32_t t_tel = t_stats;
     rv_item_t it;
     uint8_t rxb[64];
     for (;;) {
         if (xQueueReceive(s_q, &it, pdMS_TO_TICKS(50)) == pdTRUE) handle(&it);
-        int r = uart_read_bytes(RV_UART, rxb, sizeof(rxb), 0);   /* rover output: count and discard */
-        if (r > 0) s_rx_bytes += r;
+        int r = uart_read_bytes(RV_UART, rxb, sizeof(rxb), 0);   /* rover output: UBX parsed, rest counted */
+        if (r > 0) {
+            s_rx_bytes += r; s_rx_total += r;
+            for (int i = 0; i < r; i++) {
+                ubx_pvt_t pv;
+                if (ubx_feed(&s_ubx, rxb[i], &pv) == UBX_PVT) { s_pvt = pv; s_have_pvt = true; s_pvt_ms = now_ms(); s_pvt_n++; }
+            }
+        }
         rr_tick(&s_rr, now_ms());
         uint32_t t = now_ms();
+#if CONFIG_ADUM_RTK_ROVER_TELEM
+        if (t - t_tel >= CONFIG_ADUM_RTK_ROVER_TELEM_MS) { telemetry(t, t - t_tel); t_tel = t; }
+#endif
         if (t - t_stats >= CONFIG_ADUM_RTK_ROVER_STATS_S * 1000u) { stats(t - t_stats); t_stats = t; }
     }
 }
 
 void adum_rtk_rover_start(void)
 {
+    ubx_init(&s_ubx);
     rr_init(&s_rr, CONFIG_ADUM_RTK_ROVER_STALE_MS);
     s_q = xQueueCreate(RV_Q_LEN, sizeof(rv_item_t));
     const uart_config_t cfg = {.baud_rate = CONFIG_ADUM_RTK_ROVER_BAUD, .data_bits = UART_DATA_8_BITS,
