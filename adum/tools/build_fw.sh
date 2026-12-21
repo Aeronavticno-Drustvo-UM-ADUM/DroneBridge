@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Build DroneBridge firmware in the ESP-IDF 5.4.4 container (image adum-idf:5.4.4, adum/docker/Dockerfile).
+# The repo's own sdkconfig is not touched: each variant has its own build dir and sdkconfig under adum/build/.
+#
+# Usage: adum/tools/build_fw.sh [variant] [idf.py args...]
+#   variant  c3_usb   ESP32-C3, data port = native USB (USB-Serial/JTAG)   [default]
+#            c3_uart  ESP32-C3, data port = UART1 (pins from NVS gpio_tx/gpio_rx)
+#   extra args replace "build" (e.g. "fullclean").
+# Output: adum/build/<variant>/ (flash_args, *.bin)
+set -euo pipefail
+ROOT=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+VARIANT=${1:-c3_usb}
+shift || true
+IMAGE=adum-idf:5.4.4
+
+case "$VARIANT" in
+  c3_usb)  TARGET=esp32c3; DEFAULTS=config_defaults/sdkconfig.defaults.USBSerial ;;
+  c3_uart) TARGET=esp32c3; DEFAULTS=config_defaults/sdkconfig.defaults ;;
+  *) echo "unknown variant: $VARIANT" >&2; exit 2 ;;
+esac
+
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  docker build -t "$IMAGE" "$ROOT/adum/docker"
+fi
+
+BUILD=adum/build/$VARIANT
+ARGS=("$@"); [ ${#ARGS[@]} -eq 0 ] && ARGS=(build)
+docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$ROOT:/project" -w /project "$IMAGE" \
+  idf.py -B "$BUILD" -D SDKCONFIG="$BUILD/sdkconfig" -D SDKCONFIG_DEFAULTS="$DEFAULTS" -D IDF_TARGET="$TARGET" "${ARGS[@]}"

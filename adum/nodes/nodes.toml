@@ -1,0 +1,31 @@
+# ADUM ESP-NOW link: per-node DroneBridge settings (written to the NVS partition by adum/tools/flash_node.py).
+# Keys are DroneBridge NVS keys (see db_params.csv / main/db_parameters.c). Unlisted keys keep db_params.csv defaults.
+# espnow_secret is NOT stored here: env ADUM_ESPNOW_SECRET or adum/nodes/secret.local (git-ignored, auto-generated).
+
+[common]
+wifi_chan = 13          # 2.4 GHz channel 1..13 (bench choice; final channel TBD)
+proto = 4               # 4 = MAVLink
+serial_timeout = 2      # ms, UART idle time before a partial packet is sent
+trans_pack_size = 215   # bytes, ESP-NOW payload max (firmware clamps to 215 anyway)
+baud = 460800           # bd, UART data port (ignored by the c3_usb variant)
+radio_dis_onarm = 0     # never switch the radio off on an armed heartbeat
+rep_rssi_dbm = 1        # RADIO_STATUS RSSI in dBm
+ant_use_ext = 0
+
+[nodes.gnd]             # base station
+usb_serial = "F0:9E:9E:AD:DC:FC"
+variant = "c3_usb"
+esp32_mode = 5          # ESP-NOW GND
+espnow_air2air = 0
+
+[nodes.robot]
+usb_serial = "F0:9E:9E:AD:DD:3C"
+variant = "c3_usb"      # bench: USB data port; later c3_uart
+esp32_mode = 4          # ESP-NOW AIR
+espnow_air2air = 1      # receives INAV HEARTBEAT from the aircraft node
+
+[nodes.aircraft]
+usb_serial = ""         # board not yet assigned
+variant = "c3_usb"
+esp32_mode = 4
+espnow_air2air = 1      # receives robot ADUM_GPS_PVT
