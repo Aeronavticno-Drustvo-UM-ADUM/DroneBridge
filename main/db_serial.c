@@ -44,6 +44,9 @@
 #define FASTMAVLINK_ROUTER_COMPONENTS_MAX  5
 
 #include "db_mavlink_msgs.h"
+#ifdef CONFIG_ADUM_RTK_ROVER
+#include "adum_rtk_rover.h"
+#endif
 
 #define TAG "DB_SERIAL"
 
@@ -305,6 +308,11 @@ void db_parse_mavlink_from_radio(int *tcp_clients, udp_conn_list_t *udp_conns, u
             }
             if (result.res == FASTMAVLINK_PARSE_RESULT_OK) {
                 db_status_led_mark_radio_rx();
+#ifdef CONFIG_ADUM_RTK_ROVER
+                if (result.msgid == FASTMAVLINK_MSG_ID_GPS_RTCM_DATA) {
+                    adum_rtk_rover_on_gps_rtcm(parser->frame_buf, result.frame_len);
+                }
+#endif
                 // AIR-to-AIR traffic is forwarded to the local FC without allowing peer traffic to control this endpoint.
                 if (allow_local_endpoint_handling) {
                     fmav_frame_buf_to_msg(&msg, &result, parser->frame_buf);

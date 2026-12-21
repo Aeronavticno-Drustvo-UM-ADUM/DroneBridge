@@ -51,6 +51,9 @@
 #ifdef CONFIG_ADUM_RTK_BASE
 #include "adum_rtk_base.h"
 #endif
+#ifdef CONFIG_ADUM_RTK_ROVER
+#include "adum_rtk_rover.h"
+#endif
 
 #include <db_timers.h>
 
@@ -847,6 +850,9 @@ void app_main() {
     db_start_control_module();
 #ifdef CONFIG_ADUM_RTK_BASE
     adum_rtk_base_start();
+#endif
+#ifdef CONFIG_ADUM_RTK_ROVER
+    adum_rtk_rover_start();
 #endif
 
     db_timer_start_mavlink_heartbeat();

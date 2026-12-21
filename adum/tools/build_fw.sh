@@ -6,6 +6,7 @@
 #   variant  c3_usb   ESP32-C3, data port = native USB (USB-Serial/JTAG)   [default]
 #            c3_uart  ESP32-C3, data port = UART1 (pins from NVS gpio_tx/gpio_rx)
 #            c3_base  c3_usb + RTK base task on UART1 (components/adum_rtk_base), ESP log on USB
+#            c3_rover c3_uart + RTK rover output (components/adum_rtk_rover): UART0 GPIO10/8 raw RTCM, UART1 MAVLink, ESP log on USB-Serial/JTAG console
 #            c3_base_test  c3_base with survey max time 5 s (TEST ONLY)
 #   extra args replace "build" (e.g. "fullclean").
 # Output: adum/build/<variant>/ (flash_args, *.bin)
@@ -19,6 +20,7 @@ case "$VARIANT" in
   c3_usb)  TARGET=esp32c3; DEFAULTS=config_defaults/sdkconfig.defaults.USBSerial ;;
   c3_uart) TARGET=esp32c3; DEFAULTS=config_defaults/sdkconfig.defaults ;;
   c3_base) TARGET=esp32c3; DEFAULTS="config_defaults/sdkconfig.defaults.USBSerial;adum/config/sdkconfig.defaults.rtk_base" ;;
+  c3_rover) TARGET=esp32c3; DEFAULTS="config_defaults/sdkconfig.defaults;adum/config/sdkconfig.defaults.rtk_rover" ;;
   c3_base_test) TARGET=esp32c3; DEFAULTS="config_defaults/sdkconfig.defaults.USBSerial;adum/config/sdkconfig.defaults.rtk_base;adum/config/sdkconfig.defaults.rtk_base_test" ;;
   *) echo "unknown variant: $VARIANT" >&2; exit 2 ;;
 esac

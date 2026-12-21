@@ -12,7 +12,7 @@ RTK base (node "base"): the surveyed position is stored in the ESP NVS (namespac
   python3 adum/tools/flash_node.py base --resurvey    # = --nvs-only: rewrites the NVS image, erases the stored position -> new survey at next boot
 A moved base is NOT detected automatically: run --resurvey after moving it.
 
-Variants (nodes.toml `variant`): c3_usb, c3_uart, c3_base (firmware from adum/build/<variant>).
+Variants (nodes.toml `variant`): c3_usb, c3_uart, c3_base, c3_rover (firmware from adum/build/<variant>).
 The board is found by its USB serial number (/dev/serial/by-id). Boards running the c3_usb variant keep
 USB-Serial/JTAG active, so esptool can reset them into the bootloader without the BOOT button.
 """

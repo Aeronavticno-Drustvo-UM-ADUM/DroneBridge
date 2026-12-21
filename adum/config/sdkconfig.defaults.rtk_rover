@@ -1,0 +1,4 @@
+# c3_rover variant (base: config_defaults/sdkconfig.defaults, data port = UART1 for the robot computer MAVLink link).
+# UART0 is used by components/adum_rtk_rover (raw RTCM to the rover receiver), so the ESP console/log moves to USB-Serial/JTAG.
+CONFIG_ADUM_RTK_ROVER=y
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

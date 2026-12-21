@@ -1,0 +1,38 @@
+menu "ADUM RTK rover output"
+
+    config ADUM_RTK_ROVER
+        bool "Write received GPS_RTCM_DATA as raw RTCM3 to a rover receiver on UART0"
+        default n
+        help
+            Hook in db_parse_mavlink_from_radio() copies GPS_RTCM_DATA frames into a queue; a task reassembles
+            the fragments, checks CRC-24Q and writes the raw RTCM3 frames to UART0. The ESP console must not
+            use UART0 (use ESP_CONSOLE_USB_SERIAL_JTAG). The DroneBridge MAVLink data port stays on UART1.
+
+    config ADUM_RTK_ROVER_BAUD
+        int "Rover UART0 baud"
+        default 115200
+        depends on ADUM_RTK_ROVER
+
+    config ADUM_RTK_ROVER_TX_PIN
+        int "ESP TX pin (to rover RX)"
+        default 10
+        depends on ADUM_RTK_ROVER
+
+    config ADUM_RTK_ROVER_RX_PIN
+        int "ESP RX pin (from rover TX; bytes are counted and discarded)"
+        default 8
+        depends on ADUM_RTK_ROVER
+
+    config ADUM_RTK_ROVER_STALE_MS
+        int "Stale timeout [ms]: reassembly older than this is dropped"
+        default 2000
+        range 100 60000
+        depends on ADUM_RTK_ROVER
+
+    config ADUM_RTK_ROVER_STATS_S
+        int "Statistics log interval [s]"
+        default 10
+        range 1 600
+        depends on ADUM_RTK_ROVER
+
+endmenu
