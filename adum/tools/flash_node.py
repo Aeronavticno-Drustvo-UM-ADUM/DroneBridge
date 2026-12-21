@@ -7,6 +7,7 @@ Usage:
   python3 adum/tools/flash_node.py gnd --dry-run      # print CSV and commands
   python3 adum/tools/flash_node.py gnd --reset        # restart the board into the firmware (watchdog reset, no BOOT button)
 
+Variants (nodes.toml `variant`): c3_usb, c3_uart, c3_base (firmware from adum/build/<variant>).
 The board is found by its USB serial number (/dev/serial/by-id). Boards running the c3_usb variant keep
 USB-Serial/JTAG active, so esptool can reset them into the bootloader without the BOOT button.
 """

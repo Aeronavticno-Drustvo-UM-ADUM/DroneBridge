@@ -1,0 +1,5 @@
+# c3_base variant: RTK base task on UART1 (needs the USBSerial data port).
+# Secondary USB console cannot be used: DB_SERIAL_OPTION_JTAG depends on ESP_CONSOLE_SECONDARY_NONE (main/Kconfig.projbuild).
+# So the ESP log goes to USB through esp_log_set_vprintf + usb_serial_jtag_write_bytes (component option below).
+CONFIG_ADUM_RTK_BASE=y
+CONFIG_ADUM_RTK_BASE_LOG_VPRINTF=y

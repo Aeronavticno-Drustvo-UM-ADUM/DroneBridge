@@ -1,0 +1,37 @@
+menu "ADUM RTK base station"
+
+    config ADUM_RTK_BASE
+        bool "Run the ADUM RTK base task (configures a u-blox ZED-X20P on UART1)"
+        default n
+        help
+            Starts a task that configures the receiver (CFG-VALSET, RAM), runs survey-in, fixes the base
+            position and logs the receiver output statistics. Needs the USB-Serial/JTAG data port
+            (DB_SERIAL_OPTION_JTAG) because the task uses UART1.
+
+    config ADUM_RTK_BASE_BAUD
+        int "Receiver UART baud"
+        default 115200
+        depends on ADUM_RTK_BASE
+
+    config ADUM_RTK_BASE_TX_PIN
+        int "ESP TX pin (to receiver RX)"
+        default 1
+        depends on ADUM_RTK_BASE
+
+    config ADUM_RTK_BASE_RX_PIN
+        int "ESP RX pin (from receiver TX)"
+        default 0
+        depends on ADUM_RTK_BASE
+
+    config ADUM_RTK_BASE_STATS_S
+        int "Statistics log interval [s]"
+        default 10
+        range 1 600
+        depends on ADUM_RTK_BASE
+
+    config ADUM_RTK_BASE_LOG_VPRINTF
+        bool "Route the ESP log through usb_serial_jtag_write_bytes (if secondary console is garbled)"
+        default n
+        depends on ADUM_RTK_BASE
+
+endmenu

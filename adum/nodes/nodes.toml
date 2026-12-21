@@ -18,6 +18,12 @@ variant = "c3_usb"
 esp32_mode = 5          # ESP-NOW GND
 espnow_air2air = 0
 
+[nodes.base]            # base station with u-blox ZED-X20P on UART1 (GPIO1 TX, GPIO0 RX), RTK base task
+usb_serial = "F0:9E:9E:AD:6D:94"
+variant = "c3_base"
+esp32_mode = 5          # ESP-NOW GND
+espnow_air2air = 0
+
 [nodes.robot]
 usb_serial = "F0:9E:9E:AD:DD:3C"
 variant = "c3_usb"      # bench: USB data port; later c3_uart

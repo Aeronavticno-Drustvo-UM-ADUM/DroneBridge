@@ -5,6 +5,7 @@
 # Usage: adum/tools/build_fw.sh [variant] [idf.py args...]
 #   variant  c3_usb   ESP32-C3, data port = native USB (USB-Serial/JTAG)   [default]
 #            c3_uart  ESP32-C3, data port = UART1 (pins from NVS gpio_tx/gpio_rx)
+#            c3_base  c3_usb + RTK base task on UART1 (components/adum_rtk_base), ESP log on USB
 #   extra args replace "build" (e.g. "fullclean").
 # Output: adum/build/<variant>/ (flash_args, *.bin)
 set -euo pipefail
@@ -16,6 +17,7 @@ IMAGE=adum-idf:5.4.4
 case "$VARIANT" in
   c3_usb)  TARGET=esp32c3; DEFAULTS=config_defaults/sdkconfig.defaults.USBSerial ;;
   c3_uart) TARGET=esp32c3; DEFAULTS=config_defaults/sdkconfig.defaults ;;
+  c3_base) TARGET=esp32c3; DEFAULTS="config_defaults/sdkconfig.defaults.USBSerial;adum/config/sdkconfig.defaults.rtk_base" ;;
   *) echo "unknown variant: $VARIANT" >&2; exit 2 ;;
 esac
 

@@ -48,6 +48,9 @@
 #include "db_serial.h"
 #include "db_led_indicator.h"
 #include "globals.h"
+#ifdef CONFIG_ADUM_RTK_BASE
+#include "adum_rtk_base.h"
+#endif
 
 #include <db_timers.h>
 
@@ -842,6 +845,9 @@ void app_main() {
     }
     ESP_ERROR_CHECK(init_fs());
     db_start_control_module();
+#ifdef CONFIG_ADUM_RTK_BASE
+    adum_rtk_base_start();
+#endif
 
     db_timer_start_mavlink_heartbeat();
     db_timer_start_mavlink_radio_status();

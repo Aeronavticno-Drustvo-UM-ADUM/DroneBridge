@@ -1,0 +1,148 @@
+# Copy of fixme/esp32/tools/base_setup.toml (2026-12-21); [connection] url dropped. Read by adum/tools/gen_rtk_base_cfg.py -> components/adum_rtk_base/rtk_base_cfg_gen.h
+# Base station settings for the u-blox ZED-X20P behind the ESP32 relay.
+# Used by base_setup.py.  Edit values here, then run:
+#     uv run python esp32/tools/base_setup.py              # apply (RAM) + survey-in
+#     uv run python esp32/tools/base_setup.py --show       # read current values only
+#     uv run python esp32/tools/base_setup.py --save       # apply and also store in flash
+#
+# Defaults below = the receiver's current values (read 2026-12-20), except where marked CHANGED.
+
+[connection]
+baud = 115200                              # baud the receiver's UART2 uses now
+port = "UART2"                             # receiver port wired to the ESP: messages go out here
+
+# ---------------------------------------------------------------- survey-in
+# The base must know its own position before its corrections are usable.
+# The receiver ends survey-in only when BOTH min_time_s AND accuracy_limit_m are met.
+# This script adds "or max_time_s": if the accuracy is not reached by then, it takes the
+# averaged position so far and switches the base to fixed mode at that position.
+# Absolute accuracy of the base = absolute accuracy of the rover; relative rover-to-base
+# accuracy (what RTK gives) is not affected.
+[survey_in]
+accuracy_limit_m = 5.0     # stop when the averaged position is this good [m]
+max_time_s = 30            # ... or after this many seconds of survey, whichever is first [s]
+min_time_s = 1             # receiver minimum survey duration [s]
+start_timeout_s = 300      # give up if the survey has not started (no fix) within this [s]
+
+# ---------------------------------------------------------------- solution rate and filter
+[solution]
+measurement_period_ms = 1000   # 1000 = 1 Hz, 500 = 2 Hz, 200 = 5 Hz. RTCM rate follows this.
+nav_ratio = 1                  # navigation solutions per measurement (keep 1)
+dynamic_model = "stationary"   # CHANGED (was portable). A base does not move.
+                               # options: portable, stationary, pedestrian, automotive, sea,
+                               #          airborne1g, airborne2g, airborne4g, wrist, bike, mower
+min_elevation_deg = 10         # ignore satellites below this elevation [deg]
+min_cn0_dbhz = 6               # ignore signals weaker than this [dBHz]
+min_satellites = 3             # minimum satellites for a navigation solution
+
+# ---------------------------------------------------------------- constellations and signals
+# THESE SETTINGS DEPEND ON THE ROVER. Only signals that BOTH receivers track help RTK; other signals
+# only cost bandwidth, and a signal the rover needs but the base does not send slows the fix a lot.
+# Current profile: **UM626N rover** (L1/L5 receiver: GPS L1/L5, Galileo E1/E5a, BeiDou B1I/B2a).
+# Tested 2026-12-20 (um626n/docs/UM626N_reference.md §13.10): with this profile the rover re-fixes in ~3 s,
+# GPS+BeiDou alone in 2.8 s (51 s with the X20P default plan, where BeiDou B1I is missing).
+#
+# How the X20P chooses signals (ZED-X20P integration manual UBXDOC-963802114-12901 R05 §2.2.4):
+# 1. A "signal plan" decides which signals CAN be tracked. The *_ENA switches below cannot add a
+#    signal that is not in the plan; they can only switch plan signals off.
+#      SP2 (default): GPS L1/L2C/L5, GAL E1/E5a/E6, BDS B1C/B2a/B3I    (no BeiDou B1I)
+#      SP6:           GPS L1/L2C/L5, GAL E1/E5a,    BDS B1I/B1C/B2a    (no E6, no B3I)
+#      SP1:           GPS L1/L2C/L5, GAL E1/E5a/E6, BDS B1I/B1C/B2a/B3I
+# 2. Into RTCM 1124 the X20P puts only ONE BeiDou signal from the L1 band: the one it uses itself,
+#    which is B1C whenever B1C is on. To send B1I: plan 6 AND b1c = false (tested, §13.10).
+#
+# Other rovers (NOT tested; check what the rover tracks in its data sheet first):
+#   L1/L5 rover like UM626N   -> plan 6, gps l2c=false, galileo e6=false, beidou b1c=false, b3=false (this file)
+#   L1/L2 rover like ZED-F9P  -> (F9P: GPS L1/L2C, GAL E1/E5b, BDS B1I/B2I, GLONASS L1/L2) the X20P has no E5b,
+#                                no B2I and (HPG 2.02) no GLONASS in any plan, so only GPS L1/L2C, GAL E1, BDS B1I
+#                                are common: plan 6, l2c=true, b1c=false; RTCM 1074/1094/1124. Expect slow,
+#                                fragile RTK (single frequency on GAL/BDS).
+#   Another X20P as rover     -> plan 2 and all signals on (the u-blox default; IM §2.4.4: corrections must
+#                                match the rover's signal configuration).
+# Changing signals restarts the receiver's tracking (a few seconds without a fix).
+[signals]
+plan = 6        # CFG_SIGNAL_PLAN: 2 = SP2 (default), 6 = SP6, 1 = SP1. Written first, before the switches below.
+
+[constellations.gps]
+enabled = true
+l1ca = true
+l2c = false     # UM626N has no L2; off = smaller RTCM 1074
+l5 = true       # GPS L5 is flagged "unhealthy" (pre-operational) and not used by the base itself; it is still sent
+
+[constellations.galileo]
+enabled = true
+e1 = true
+e5a = true
+e5b = false     # not in any X20P plan
+e6 = false      # UM626N has no E6 (also not in plan 6)
+
+[constellations.beidou]
+enabled = true
+b1 = true       # B1I: the BeiDou L1 signal the UM626N uses (needs plan 6 or 1)
+b1c = false     # must be off, otherwise RTCM 1124 carries B1C instead of B1I
+b2 = false      # B2I: not in any X20P plan
+b2a = true
+b3 = false      # UM626N has no B3I (also not in plan 6)
+
+[constellations.glonass]
+enabled = false  # if true, also enable RTCM 1084 (or 1087) and 1230 below
+l1 = true
+l2 = true
+
+[constellations.qzss]   # Japanese regional system, not visible in Europe
+enabled = false
+l1ca = true
+l1s = true
+l2c = true
+l5 = true
+
+[constellations.navic]  # Indian regional system, not visible in Europe
+enabled = false
+l5 = true
+
+# ---------------------------------------------------------------- SBAS (EGNOS in Europe)
+# SBAS only improves ABSOLUTE accuracy (helps the survey-in reach accuracy_limit_m sooner).
+# It has no effect on relative RTK accuracy.
+[sbas]
+enabled = true
+use_ranging = true       # use SBAS satellites as extra ranging sources
+use_corrections = true   # apply SBAS differential corrections
+use_integrity = false    # use SBAS integrity information (can drop satellites)
+
+# ---------------------------------------------------------------- RTCM output
+# value = output every N navigation epochs (1 = every solution, i.e. 1 Hz at 1000 ms); 0 = off.
+# MSM4 = compact (pseudorange, phase, CN0). MSM7 = full resolution + Doppler, ~1.5-2x size.
+# Use either MSM4 or MSM7 per constellation, not both. The rover is reported to handle MSM4 only.
+[rtcm]
+1005 = 1    # base station position (ECEF). Required.
+1074 = 1    # GPS MSM4
+1077 = 0    # GPS MSM7
+1094 = 1    # Galileo MSM4
+1097 = 0    # Galileo MSM7
+1124 = 1    # BeiDou MSM4
+1127 = 0    # BeiDou MSM7
+1084 = 0    # GLONASS MSM4
+1087 = 0    # GLONASS MSM7
+1230 = 0    # GLONASS code-phase biases (required when GLONASS MSM is on)
+
+# ---------------------------------------------------------------- other output on the same port
+# Same rate meaning as RTCM. Useful for watching the base; costs bandwidth on the link.
+[nmea]
+GGA = 1     # position + fix quality
+RMC = 1     # position, speed, date
+GSA = 0     # CHANGED (was 1): satellites used + DOP
+GSV = 0     # CHANGED (was 1): satellites in view (large, many lines)
+GLL = 0     # CHANGED (was 1): position only
+VTG = 0     # CHANGED (was 1): course and speed
+GST = 0     # position error statistics
+
+[ubx]
+NAV-PVT = 1    # position, fix type, accuracy (binary)
+NAV-SVIN = 1   # survey-in progress; the script watches this message
+NAV-SAT = 0    # per-satellite info (elevation, CN0, used)
+MON-COMMS = 0  # port statistics (bytes, usage)
+
+# ---------------------------------------------------------------- advanced: raw keys
+# Any pyubx2 key name = raw value (no scaling), written as-is after everything above.
+[raw]
+# CFG_SIGNAL_HEALTH_L5 = 1    # use GPS L5 although flagged unhealthy (pre-operational), IM §2.2.5
