@@ -27,6 +27,10 @@
 #endif
 #include "adum_rtk_base.h"
 #include "rtk_base_cfg_gen.h"
+#ifdef CONFIG_ADUM_GNSS_TUNNEL
+#include "driver/usb_serial_jtag.h"
+#include "adum_gnss_tunnel.h"
+#endif
 #ifdef CONFIG_ADUM_RTK_BASE_ESPNOW
 #include "common/common.h"   /* fastmavlink (components/fmav_c_lib_v2) */
 /* DroneBridge main/ symbols (main/db_esp32_control.h, main/db_mavlink_msgs.h); declared here to avoid a main <-> component cycle */
@@ -81,8 +85,15 @@ static bool s_ready;          /* BASE READY reached in this session */
 static uint8_t s_rxbuf[256];
 static uint8_t s_txbuf[RB_TX_PAYLOAD_MAX + 8];
 
-/** Return milliseconds since boot. */
-static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
+/* Task clock: real time minus the time spent in GNSS tunnel passthrough. While the PC owns the receiver the
+ * sequence is frozen inside pump(); subtracting the pause lets every running timeout (ACK wait, survey, silence
+ * detection) continue where it stopped instead of failing at once after the tunnel ends. */
+static int64_t s_pause_ms;
+
+/** Return milliseconds since boot, minus the time spent in tunnel passthrough (task clock). */
+static int64_t now_ms(void) { return esp_timer_get_time() / 1000 - s_pause_ms; }
+
+static bool s_tun_hold;      /* PC owns the receiver (tunnel passthrough): receiver replies must not drive the sequence */
 
 /** Count one frame with identifier id in a counter table; table full -> overflow counter. */
 static void cnt_inc(rb_cnt_t *tab, uint32_t id)
@@ -140,6 +151,9 @@ static void on_ubx(const uint8_t *b, uint16_t n)
     uint16_t len = n - 8;
     const uint8_t *p = b + 6;
     cnt_inc(s_iv.ubx, ((uint32_t)cls << 8) | id);
+    /* In passthrough the PC's polls produce ACK/VALGET/MON-VER/SVIN replies: keep them away from the paused sequence
+     * (only NAV-PVT, which the silence check watches, is still taken). */
+    if (s_tun_hold && !(cls == 0x01 && id == 0x07)) return;
     if (cls == 0x05 && len >= 2) {
         s_rx.ack_ok = (id == 0x01); s_rx.ack_cls = p[0]; s_rx.ack_id = p[1]; s_rx.ack_seq++;
     } else if (cls == 0x0A && id == 0x04) {
@@ -270,9 +284,13 @@ static void fr_push(uint8_t b)
 
 /* ---------------------------------------------------------------- UART helpers */
 
-/** Read bytes for up to timeout_ms (returns after the first chunk) and run them through the framer. */
+static void tun_check(void);
+
+/** Read bytes for up to timeout_ms (returns after the first chunk) and run them through the framer.
+ *  Every wait of the sequence goes through here, so this is also where a GNSS tunnel request takes over (tun_check). */
 static void pump(uint32_t timeout_ms)
 {
+    tun_check();
     int n = uart_read_bytes(RB_UART, s_rxbuf, sizeof(s_rxbuf), pdMS_TO_TICKS(timeout_ms));
     if (n <= 0) return;
     s_rx.rx_ms = now_ms();
@@ -314,6 +332,72 @@ static bool wait_ack(uint8_t cls, uint8_t id, uint32_t timeout_ms, bool *nak)
         }
     }
     return false;
+}
+
+/* ---------------------------------------------------------------- GNSS UART tunnel (PC <-> X20P over SERIAL_CONTROL) */
+
+#ifdef CONFIG_ADUM_GNSS_TUNNEL
+#define RB_TUN_Q_LEN 16          /* queued tunnel requests (USB input task -> this task) */
+#define RB_TUN_READ_MS 5         /* UART read wait in passthrough [ms]: well below the 20 ms reply flush */
+#define RB_TUN_USB_TIMEOUT_MS 20 /* max wait for space in the USB TX ring per reply [ms] */
+
+static gt_t s_gt;
+
+/** Tunnel -> receiver UART1 (called only from this task: single writer). */
+static int tun_uart_write(const uint8_t *d, uint16_t n) { return uart_write_bytes(RB_UART, d, n); }
+/** Current UART1 baud [bd]. */
+static uint32_t tun_get_baud(void) { uint32_t b = 0; uart_get_baudrate(RB_UART, &b); return b; }
+/** Set UART1 baud [bd]. */
+static void tun_set_baud(uint32_t b) { uart_set_baudrate(RB_UART, b); }
+/** Reply frame -> PC on the USB data port (the base is the GND node: its USB port is the GCS link). */
+static bool tun_send(const uint8_t *f, uint16_t n)
+{
+    return usb_serial_jtag_write_bytes(f, n, pdMS_TO_TICKS(RB_TUN_USB_TIMEOUT_MS)) == n;
+}
+
+/** Passthrough: the sequence is frozen here; receiver bytes keep going through the framer (RTCM forwarding to
+ *  ESP-NOW continues if BASE READY) and to the PC; PC bytes go to the receiver. Returns when the tunnel ends. */
+static void tun_hold(void)
+{
+    int64_t t0 = esp_timer_get_time() / 1000;
+    s_tun_hold = true;
+    ESP_LOGI(TAG, "GNSS tunnel: sequence paused, receiver owned by the PC (RTCM forwarding %s)", s_ready ? "on" : "off (not ready)");
+    while (gt_poll(&s_gt)) {
+        int n = uart_read_bytes(RB_UART, s_rxbuf, sizeof(s_rxbuf), pdMS_TO_TICKS(RB_TUN_READ_MS));
+        if (n <= 0) continue;
+        s_iv.bytes += n;
+        for (int i = 0; i < n; i++) fr_push(s_rxbuf[i]);
+        gt_feed(&s_gt, s_rxbuf, n);
+    }
+    s_tun_hold = false;
+    int64_t paused = esp_timer_get_time() / 1000 - t0;
+    s_pause_ms += paused;
+    /* NAV-PVT / byte times stamped during the pause lie "in the future" of the shifted clock: pull them back. */
+    int64_t now = now_ms();
+    s_rx.rx_ms = now;
+    if (s_rx.pvt_ms > now) s_rx.pvt_ms = now;
+    ESP_LOGI(TAG, "GNSS tunnel: sequence resumed after %lld ms (receiver config may have changed: monitor/verify will catch it)",
+             (long long)paused);
+}
+
+/** Take queued tunnel requests; enter passthrough when one asks for it. */
+static void tun_check(void)
+{
+    if (!s_tun_hold && gt_poll(&s_gt)) tun_hold();
+}
+
+bool adum_rtk_base_on_serial_control(const uint8_t *frame, uint16_t len) { return gt_hook(&s_gt, frame, len); }
+#else
+/** Tunnel disabled. */
+static void tun_check(void) {}
+bool adum_rtk_base_on_serial_control(const uint8_t *frame, uint16_t len) { (void)frame; (void)len; return false; }
+#endif
+
+/** Wait ms without touching the receiver, but let a tunnel request take over (replaces a plain vTaskDelay). */
+static void idle_wait_ms(uint32_t ms)
+{
+    int64_t end = now_ms() + ms;
+    while (now_ms() < end) { tun_check(); vTaskDelay(pdMS_TO_TICKS(20)); }
 }
 
 /* ---------------------------------------------------------------- CFG-VALSET / VALGET */
@@ -1029,7 +1113,7 @@ static void run_session(void)
     s_ready = true;
     ESP_LOGI(TAG, "BASE READY ECEF [0.1 mm] X=%lld Y=%lld Z=%lld, accuracy %lu.%04lu m, %lld ms since session start, %lld ms since boot",
              (long long)s_fix_xyz[0], (long long)s_fix_xyz[1], (long long)s_fix_xyz[2], (unsigned long)(s_fix_acc / 10000),
-             (unsigned long)(s_fix_acc % 10000), (long long)(now_ms() - t_sess), (long long)now_ms());
+             (unsigned long)(s_fix_acc % 10000), (long long)(now_ms() - t_sess), (long long)(esp_timer_get_time() / 1000));
     if (s_kick_ms) { ESP_LOGI(TAG, "TEST kick -> BASE READY %lld ms", (long long)(now_ms() - s_kick_ms)); s_kick_ms = 0; }
     test_kick();
     ESP_LOGI(TAG, "step g: monitoring, stats every %d s", CONFIG_ADUM_RTK_BASE_STATS_S);
@@ -1071,7 +1155,7 @@ static void rtk_base_task(void *arg)
         s_fails = s_ready ? 1 : s_fails + 1; fails = s_fails;
         uint32_t d = backoff_s[fails - 1 < 3 ? fails - 1 : 3];
         ESP_LOGW(TAG, "session ended, retry from step a in %lu s", (unsigned long)d);
-        vTaskDelay(pdMS_TO_TICKS(d * 1000));
+        idle_wait_ms(d * 1000);
     }
 }
 
@@ -1079,6 +1163,11 @@ void adum_rtk_base_start(void)
 {
 #ifdef CONFIG_ADUM_RTK_BASE_LOG_VPRINTF
     esp_log_set_vprintf(usb_vprintf);
+#endif
+#ifdef CONFIG_ADUM_GNSS_TUNNEL
+    const gt_ops_t ops = {.uart_write = tun_uart_write, .uart_get_baud = tun_get_baud, .uart_set_baud = tun_set_baud,
+                          .send_frame = tun_send};
+    gt_init(&s_gt, "base", CONFIG_ADUM_GNSS_TUNNEL_BASE_COMPID, &ops, RB_TUN_Q_LEN);
 #endif
     if (xTaskCreate(rtk_base_task, "rtk_base", RB_TASK_STACK, NULL, 4, NULL) != pdPASS) {
         ESP_LOGE(TAG, "task creation failed");
@@ -1089,4 +1178,6 @@ void adum_rtk_base_start(void)
 #include "adum_rtk_base.h"
 /** Disabled build: nothing to start. */
 void adum_rtk_base_start(void) {}
+/** Disabled build: no tunnel, never consumes a frame. */
+bool adum_rtk_base_on_serial_control(const uint8_t *frame, uint16_t len) { (void)frame; (void)len; return false; }
 #endif

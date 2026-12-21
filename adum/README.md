@@ -32,6 +32,32 @@ Variants: `c3_usb` (data over native USB, `config_defaults/sdkconfig.defaults.US
 - `flash_node.py base --resurvey` (= `--nvs-only`): rewrites NVS, erases the stored position, new survey at next boot.
   Required after moving the base: no automatic distance check.
 
+## GNSS UART tunnel (configure base X20P / robot UM626N from the PC)
+Variants `c3_base` and `c3_rover` (code `components/adum_rtk_base/adum_gnss_tunnel.[ch]`, used by both, Kconfig `ADUM_GNSS_TUNNEL*`). The PC talks
+MAVLink SERIAL_CONTROL (126, device GPS1) to the base USB port; `target_component` selects the receiver: 220 = base X20P
+(consumed by the base node), 221 = robot UM626N (base -> ESP-NOW -> robot). First request with flag EXCLUSIVE enters
+passthrough, a request without it or 30 s without requests leaves it (node UART baud restored). Meanwhile the base pauses
+its own config/verify sequence (task clock frozen) and keeps forwarding RTCM; the robot keeps writing RTCM to the rover
+(same task, never interleaved), pauses its TX probe and keeps sending telemetry.
+```sh
+uv run adum/tools/gnss_tunnel.py                     # base USB port from nodes.toml; Ctrl-C ends
+#   rfc2217://localhost:4101 = base X20P, rfc2217://localhost:4102 = robot UM626N (--raw: socket://)
+#   --fixed-baud: ignore the client's baud (rfc2217 clients default to 9600 bd if they do not set one)
+uv run adum/tools/gnss_tunnel.py --self-test         # offline check, no hardware
+```
+The tool owns the USB port and prints robot STATUSTEXT and ESP log lines (do not run `robot_telem.py`/`usb_log.py`
+at the same time). After the tunnel the base resumes where it stopped; tunnel changes to the X20P stay until the base
+monitor sees a problem (no NAV-PVT/bytes 5 s, RTCM low) or the next boot: the new session then verifies and rewrites the
+`rtk_base.toml` keys. No retransmission over ESP-NOW: tunnel bytes to/from the
+robot can be lost on a weak link.
+
+Clients (fixme repo): `esp32/tools/base_setup.py --config <copy with url = "rfc2217://localhost:4101"> --show`
+(url only from TOML). Rover: any pyserial `rfc2217://localhost:4102` client at 115200; `um626n/scripts/um626cmd.py`
+receives nothing over the tunnel (same as its parked rfc2217 issue with uartstream).
+Bench 2026-12-21 (indoor, 1 m): base `--show` OK (0.5 s, 0 drop); rover NAV-PVT 10 Hz through the tunnel, probe
+`$CFGNMEA*00` -> `$Fail,1*3F`; `CFGMSG,0,3` no reply (rover in binary output); idle exit 30.7 s on both nodes.
+Not verified: RTCM forwarding during a tunnel (base not READY indoors). The host tool exits if the base USB port drops.
+
 ## ESP32-C3 USB facts (found 2026-12-21)
 - Boards: ESP32-C3 rev 0.4, 4 MB embedded flash; firmware image header says 2 MB (upstream default), works.
 - On the USB-Serial/JTAG port, DTR/RTS drive reset and GPIO9. RTS=1 with DTR=0 = reset. Linux raises

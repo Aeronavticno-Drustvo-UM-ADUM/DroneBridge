@@ -13,15 +13,20 @@
 #include "adum_rtk_rover.h"
 #include "adum_rtcm_reasm.h"
 #include "adum_ubx.h"
+#if CONFIG_ADUM_RTK_ROVER_TELEM || defined(CONFIG_ADUM_GNSS_TUNNEL)
+extern void db_send_to_all_radio_clients(uint8_t data[], uint16_t data_length);
+extern QueueHandle_t db_espnow_send_queue;   /* radio TX queue (main/db_esp_now.c): checked so telemetry/tunnel never block */
+#endif
 #if CONFIG_ADUM_RTK_ROVER_TELEM
 #include <stdio.h>
 #include <stdlib.h>
 extern uint8_t db_get_mav_sys_id(void);
 extern uint8_t db_get_mav_comp_id(void);
-extern void db_send_to_all_radio_clients(uint8_t data[], uint16_t data_length);
 #include "../../main/db_esp32_control.h"   /* db_esp_signal_quality_t */
 extern db_esp_signal_quality_t db_esp_signal_quality;   /* main/globals.h; read-only here */
-extern QueueHandle_t db_espnow_send_queue;   /* radio TX queue (main/db_esp_now.c): checked so telemetry never blocks */
+#endif
+#ifdef CONFIG_ADUM_GNSS_TUNNEL
+#include "adum_gnss_tunnel.h"
 #endif
 
 static const char *TAG = "rtk_rover";
@@ -59,6 +64,42 @@ static char s_ln[80];
 static uint8_t s_ln_n;
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
+
+/* ---------------------------------------------------------------- GNSS UART tunnel (PC <-> UM626N over SERIAL_CONTROL) */
+#define RV_TUN_LOOP_MS 5         /* rover task wait while in passthrough [ms]: below the 20 ms reply flush */
+#ifdef CONFIG_ADUM_GNSS_TUNNEL
+#define RV_TUN_Q_LEN 16          /* queued tunnel requests (radio task -> rover task) */
+#define RV_TUN_RADIO_FREE 2      /* min free ESP-NOW TX queue slots to send a reply (same rule as telemetry) */
+
+static gt_t s_gt;
+
+/** Tunnel chunk -> rover UART0. Called only from the rover task, between RTCM frames (single writer: RTCM frames and
+ *  tunnel chunks never interleave). All or nothing, never blocks. */
+static int tun_uart_write(const uint8_t *d, uint16_t n)
+{
+    size_t free_b = 0;
+    if (uart_get_tx_buffer_free_size(RV_UART, &free_b) != ESP_OK || free_b < n) return 0;
+    return uart_write_bytes(RV_UART, d, n);
+}
+/** Current UART0 baud [bd]. */
+static uint32_t tun_get_baud(void) { uint32_t b = 0; uart_get_baudrate(RV_UART, &b); return b; }
+/** Set UART0 baud [bd]. */
+static void tun_set_baud(uint32_t b) { uart_set_baudrate(RV_UART, b); }
+/** Reply frame -> radio (GND forwards it to the PC on its USB port). Dropped if the radio queue is nearly full. */
+static bool tun_send(const uint8_t *f, uint16_t n)
+{
+    if (!db_espnow_send_queue || uxQueueSpacesAvailable(db_espnow_send_queue) < RV_TUN_RADIO_FREE) return false;
+    db_send_to_all_radio_clients((uint8_t *)f, n);
+    return true;
+}
+#define TUN_ACTIVE() gt_active(&s_gt)
+
+bool adum_rtk_rover_on_serial_control(const uint8_t *frame, uint16_t len) { return gt_hook(&s_gt, frame, len); }
+#else
+#define TUN_ACTIVE() false
+/** Tunnel disabled: never consumes a frame. */
+bool adum_rtk_rover_on_serial_control(const uint8_t *frame, uint16_t len) { (void)frame; (void)len; return false; }
+#endif
 
 void adum_rtk_rover_on_gps_rtcm(const uint8_t *frame, uint16_t len)
 {
@@ -258,20 +299,30 @@ static void rover_task(void *arg)
     rv_item_t it;
     uint8_t rxb[64];
     for (;;) {
-        if (xQueueReceive(s_q, &it, pdMS_TO_TICKS(50)) == pdTRUE) handle(&it);
-        int r = uart_read_bytes(RV_UART, rxb, sizeof(rxb), 0);   /* rover output: UBX parsed, rest counted */
-        if (r > 0) {
+        /* short wait while tunnelling so replies leave within the flush time */
+        if (xQueueReceive(s_q, &it, pdMS_TO_TICKS(TUN_ACTIVE() ? RV_TUN_LOOP_MS : 50)) == pdTRUE) handle(&it);
+#ifdef CONFIG_ADUM_GNSS_TUNNEL
+        gt_poll(&s_gt);   /* PC -> rover writes happen here, between RTCM frames (same task = single UART writer) */
+#endif
+        int r;
+        /* rover output: UBX parsed, rest counted; drain the RX ring (one 64 B read per loop would cap at ~1.3 kB/s) */
+        while ((r = uart_read_bytes(RV_UART, rxb, sizeof(rxb), 0)) > 0) {
             s_rx_bytes += r; s_rx_total += r;
             for (int i = 0; i < r; i++) {
                 ubx_pvt_t pv;
                 line_feed(rxb[i]);
                 if (ubx_feed(&s_ubx, rxb[i], &pv) == UBX_PVT) { s_pvt = pv; s_have_pvt = true; s_pvt_ms = now_ms(); s_pvt_n++; }
             }
+#ifdef CONFIG_ADUM_GNSS_TUNNEL
+            gt_feed(&s_gt, rxb, r);
+#endif
+            if (r < (int)sizeof(rxb)) break;
         }
         rr_tick(&s_rr, now_ms());
         uint32_t t = now_ms();
 #if CONFIG_ADUM_RTK_ROVER_TX_PROBE
-        if (t - t_probe >= probe_wait) { probe_send(); t_probe = t; probe_wait = CONFIG_ADUM_RTK_ROVER_TX_PROBE_S * 1000u; }
+        /* paused in passthrough: the PC owns the rover command channel (and its $Fail reply would land in the tunnel) */
+        if (!TUN_ACTIVE() && t - t_probe >= probe_wait) { probe_send(); t_probe = t; probe_wait = CONFIG_ADUM_RTK_ROVER_TX_PROBE_S * 1000u; }
 #endif
 #if CONFIG_ADUM_RTK_ROVER_TELEM
         if (t - t_tel >= CONFIG_ADUM_RTK_ROVER_TELEM_MS) { telemetry(t, t - t_tel); t_tel = t; }
@@ -284,6 +335,11 @@ void adum_rtk_rover_start(void)
 {
     ubx_init(&s_ubx);
     rr_init(&s_rr, CONFIG_ADUM_RTK_ROVER_STALE_MS);
+#ifdef CONFIG_ADUM_GNSS_TUNNEL
+    const gt_ops_t ops = {.uart_write = tun_uart_write, .uart_get_baud = tun_get_baud, .uart_set_baud = tun_set_baud,
+                          .send_frame = tun_send};
+    gt_init(&s_gt, "rover", CONFIG_ADUM_GNSS_TUNNEL_ROVER_COMPID, &ops, RV_TUN_Q_LEN);
+#endif
     s_q = xQueueCreate(RV_Q_LEN, sizeof(rv_item_t));
     const uart_config_t cfg = {.baud_rate = CONFIG_ADUM_RTK_ROVER_BAUD, .data_bits = UART_DATA_8_BITS,
                                .parity = UART_PARITY_DISABLE, .stop_bits = UART_STOP_BITS_1,
@@ -301,4 +357,5 @@ void adum_rtk_rover_start(void)
 #include "adum_rtk_rover.h"
 void adum_rtk_rover_start(void) {}
 void adum_rtk_rover_on_gps_rtcm(const uint8_t *frame, uint16_t len) { (void)frame; (void)len; }
+bool adum_rtk_rover_on_serial_control(const uint8_t *frame, uint16_t len) { (void)frame; (void)len; return false; }
 #endif

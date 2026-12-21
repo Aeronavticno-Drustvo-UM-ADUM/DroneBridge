@@ -56,3 +56,45 @@ menu "ADUM RTK base station"
         depends on ADUM_RTK_BASE
 
 endmenu
+
+menu "ADUM GNSS UART tunnel (MAVLink SERIAL_CONTROL)"
+
+    config ADUM_GNSS_TUNNEL
+        bool "Tunnel the GNSS receiver UART over MAVLink SERIAL_CONTROL (device GPS1) for configuration from a PC"
+        default y
+        depends on ADUM_RTK_BASE || ADUM_RTK_ROVER
+        help
+            A PC (adum/tools/gnss_tunnel.py) sends SERIAL_CONTROL with flag EXCLUSIVE to the node's tunnel component id;
+            the node then hands its GNSS UART to the PC (own receiver writes paused, RTCM keeps flowing) until a message
+            without EXCLUSIVE arrives or ADUM_GNSS_TUNNEL_IDLE_S passes without tunnel traffic.
+
+    config ADUM_GNSS_TUNNEL_BASE_COMPID
+        int "MAVLink component id of the base receiver tunnel (target_component)"
+        default 220
+        range 1 255
+        depends on ADUM_GNSS_TUNNEL
+        help
+            220 = MAV_COMP_ID_GPS. A dedicated id is needed because both DroneBridge nodes use compid 68 and adopt
+            their sysid from the local GCS/autopilot heartbeat (both 1 on the bench), so sysid/compid 68 cannot tell them apart.
+
+    config ADUM_GNSS_TUNNEL_ROVER_COMPID
+        int "MAVLink component id of the rover receiver tunnel (target_component)"
+        default 221
+        range 1 255
+        depends on ADUM_GNSS_TUNNEL
+        help
+            221 = MAV_COMP_ID_GPS2.
+
+    config ADUM_GNSS_TUNNEL_IDLE_S
+        int "Leave passthrough after this many seconds without a tunnel message from the PC [s]"
+        default 30
+        range 2 3600
+        depends on ADUM_GNSS_TUNNEL
+
+    config ADUM_GNSS_TUNNEL_FLUSH_MS
+        int "Send buffered receiver bytes after at most this time [ms] (or when 70 B are collected)"
+        default 20
+        range 5 500
+        depends on ADUM_GNSS_TUNNEL
+
+endmenu
