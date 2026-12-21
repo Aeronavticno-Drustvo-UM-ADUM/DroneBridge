@@ -74,6 +74,7 @@ def main() -> None:
     ap.add_argument("node")
     ap.add_argument("--nvs-only", action="store_true")
     ap.add_argument("--reset", action="store_true", help="only reset the board")
+    ap.add_argument("--variant", help="override the firmware variant of nodes.toml (e.g. c3_base_test)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--baud", type=int, default=460800, help="esptool baud (ignored on USB-Serial/JTAG)")
     a = ap.parse_args()
@@ -83,6 +84,7 @@ def main() -> None:
         sys.exit(f"unknown node {a.node}; known: {list(cfg['nodes'])}")
     node = dict(cfg["nodes"][a.node])
     usb_serial, variant = node.pop("usb_serial"), node.pop("variant")
+    variant = a.variant or variant
     port = find_port(usb_serial) if not a.dry_run else f"<{usb_serial}>"
     esptool = ["esptool", "--chip", "esp32c3", "--port", port, "-b", str(a.baud)]
 

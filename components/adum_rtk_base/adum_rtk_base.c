@@ -14,6 +14,7 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "driver/uart.h"
 #include "esp_log.h"
@@ -59,10 +60,11 @@ static uint32_t s_err_ubx, s_err_rtcm, s_err_nmea, s_err_len; /* checksum / leng
 static struct {
     uint32_t ack_seq; bool ack_ok; uint8_t ack_cls, ack_id;   /* last ACK/NAK */
     uint32_t ver_seq; uint8_t ver[512]; uint16_t ver_len;     /* MON-VER payload */
-    uint32_t valget_seq; uint8_t valget[32]; uint16_t valget_len;
+    uint32_t valget_seq; uint8_t valget[256]; uint16_t valget_len;
     uint32_t svin_seq; uint8_t svin[40]; bool svin_ok;        /* NAV-SVIN payload */
     uint8_t pvt[92]; bool pvt_ok; int64_t pvt_ms;             /* last NAV-PVT */
     int64_t rx_ms;                                            /* last time bytes arrived */
+    uint32_t r1005_seq; int64_t r1005_xyz[3];                 /* last RTCM 1005 ECEF X/Y/Z [0.1 mm] */
 } s_rx;
 
 static uint8_t s_rxbuf[256];
@@ -98,6 +100,26 @@ static uint32_t crc24q(const uint8_t *p, uint16_t len)
         }
     }
     return crc & 0xFFFFFFu;
+}
+
+/** Read len (<= 38) bits starting at bit position pos of p as a signed two's complement number. */
+static int64_t get_bits_s(const uint8_t *p, uint32_t pos, uint32_t len)
+{
+    uint64_t v = 0;
+    for (uint32_t i = 0; i < len; i++) v = (v << 1) | ((p[(pos + i) >> 3] >> (7 - ((pos + i) & 7))) & 1u);
+    if (v & (1ull << (len - 1))) v |= ~0ull << len;
+    return (int64_t)v;
+}
+
+/** Store ECEF X/Y/Z (DF025/026/027, 0.1 mm) of a CRC-verified RTCM 1005 frame (buf = D3..CRC, n bytes). */
+static void on_rtcm1005(const uint8_t *b, uint16_t n)
+{
+    if (n < 3 + 19 + 3) return;
+    const uint8_t *p = b + 3;   /* payload: type 12, station 12, 6+1+1+1+1 flags, X 38, 1+1, Y 38, 2, Z 38 bits */
+    s_rx.r1005_xyz[0] = get_bits_s(p, 34, 38);
+    s_rx.r1005_xyz[1] = get_bits_s(p, 74, 38);
+    s_rx.r1005_xyz[2] = get_bits_s(p, 114, 38);
+    s_rx.r1005_seq++;
 }
 
 /** Handle a complete, checksum-verified UBX frame (buf = sync..checksum). */
@@ -157,7 +179,11 @@ static void fr_push(uint8_t b)
                 uint32_t crc = crc24q(s_fr.buf, s_fr.n - 3);
                 uint32_t rx = ((uint32_t)s_fr.buf[s_fr.n - 3] << 16) | (s_fr.buf[s_fr.n - 2] << 8) | s_fr.buf[s_fr.n - 1];
                 if (crc == rx) {
-                    if (s_fr.n >= 5) cnt_inc(s_iv.rtcm, (s_fr.buf[3] << 4) | (s_fr.buf[4] >> 4));
+                    if (s_fr.n >= 5) {
+                        uint32_t type = (s_fr.buf[3] << 4) | (s_fr.buf[4] >> 4);
+                        cnt_inc(s_iv.rtcm, type);
+                        if (type == 1005) on_rtcm1005(s_fr.buf, s_fr.n);
+                    }
                 } else s_err_rtcm++;
                 s_fr.mode = FR_IDLE;
             }
@@ -287,9 +313,88 @@ static int read_key_u8(uint32_t key_id)
     return -1;
 }
 
+/* ---------------------------------------------------------------- verification helpers */
+
+#ifdef CONFIG_ADUM_RTK_BASE_TEST_SURVEY_MAX_S
+#define RB_SVIN_MAX_S ((CONFIG_ADUM_RTK_BASE_TEST_SURVEY_MAX_S) > 0 ? (CONFIG_ADUM_RTK_BASE_TEST_SURVEY_MAX_S) : RTK_SVIN_MAX_TIME_S)
+#else
+#define RB_SVIN_MAX_S RTK_SVIN_MAX_TIME_S
+#endif
+#define RB_VALGET_CHUNK 24       /* keys per VALGET poll (reply must fit s_rx.valget) */
+#define RB_PHASE_TIMEOUT_MS 5000 /* survey-start / 1005 verification windows */
+#define RB_RESET_TIMEOUT_MS 10000
+
+static char s_reason[112];       /* failure reason of the step that just failed */
+
+/** Log "step X OK/FAIL (reason, ms)" for a step that started at t0_ms; return ok. */
+static bool step_result(char step, bool ok, int64_t t0_ms)
+{
+    if (ok) ESP_LOGI(TAG, "step %c OK (%lld ms)", step, (long long)(now_ms() - t0_ms));
+    else ESP_LOGE(TAG, "step %c FAIL (%s, %lld ms)", step, s_reason, (long long)(now_ms() - t0_ms));
+    return ok;
+}
+
+/** Value size [bytes] encoded in a CFG key id (bits 28..30). */
+static uint8_t key_size(uint32_t id)
+{
+    switch ((id >> 28) & 7) { case 1: case 2: return 1; case 3: return 2; case 4: return 4; default: return 8; }
+}
+
+/** Mask selecting the low size_bytes bytes of a value. */
+static uint32_t size_mask(uint8_t size_bytes) { return size_bytes >= 4 ? 0xFFFFFFFFu : ((1u << (8 * size_bytes)) - 1u); }
+
+/** VALGET (RAM) read-back of keys k[0..n) (n <= RB_VALGET_CHUNK) compared with their values. Return mismatch/missing count. */
+static int verify_chunk(const rtk_cfg_key_t *k, size_t n)
+{
+    uint8_t pl[4 + 4 * RB_VALGET_CHUNK] = {0, 0, 0, 0};   /* version 0, layer RAM, position 0 */
+    for (size_t i = 0; i < n; i++)
+        for (int b = 0; b < 4; b++) pl[4 + 4 * i + b] = (k[i].key_id >> (8 * b)) & 0xFF;
+    uint32_t seen = s_rx.valget_seq;
+    ubx_send(0x06, 0x8B, pl, 4 + 4 * n);
+    int64_t end = now_ms() + RB_REPLY_TIMEOUT_MS;
+    while (now_ms() < end && s_rx.valget_seq == seen) pump(20);
+    if (s_rx.valget_seq == seen) { ESP_LOGE(TAG, "VALGET: no reply for %u keys", (unsigned)n); return (int)n; }
+    int bad = 0;
+    for (size_t i = 0; i < n; i++) {
+        bool found = false; uint32_t v = 0;
+        for (uint16_t o = 4; o + 4 <= s_rx.valget_len;) {
+            uint32_t id = s_rx.valget[o] | (s_rx.valget[o + 1] << 8) | (s_rx.valget[o + 2] << 16) | ((uint32_t)s_rx.valget[o + 3] << 24);
+            uint8_t sz = key_size(id);
+            if (o + 4 + sz > s_rx.valget_len) break;
+            if (id == k[i].key_id) {
+                found = true; v = 0;
+                for (int b = 0; b < sz && b < 4; b++) v |= (uint32_t)s_rx.valget[o + 4 + b] << (8 * b);
+            }
+            o += 4 + sz;
+        }
+        uint32_t m = size_mask(k[i].size_bytes);
+        if (!found) { ESP_LOGE(TAG, "VALGET: %s missing in reply", k[i].name); bad++; }
+        else if ((v & m) != (k[i].value & m)) {
+            ESP_LOGE(TAG, "VALGET mismatch %s: read %lu, wanted %lu", k[i].name, (unsigned long)(v & m), (unsigned long)(k[i].value & m));
+            bad++;
+        }
+    }
+    return bad;
+}
+
+/** Read back all keys k[0..n) in chunks and compare. Return number of mismatching or missing keys. */
+static int verify_keys(const rtk_cfg_key_t *k, size_t n)
+{
+    int bad = 0;
+    for (size_t i = 0; i < n; i += RB_VALGET_CHUNK) bad += verify_chunk(k + i, n - i < RB_VALGET_CHUNK ? n - i : RB_VALGET_CHUNK);
+    return bad;
+}
+
+/** Value of table key with the given name, or def if absent. */
+static uint32_t table_value(const char *name, uint32_t def)
+{
+    for (size_t i = 0; i < RTK_BASE_KEYS_N; i++) if (strcmp(RTK_BASE_KEYS[i].name, name) == 0) return RTK_BASE_KEYS[i].value;
+    return def;
+}
+
 /* ---------------------------------------------------------------- sequence steps */
 
-/** Poll MON-VER every second until the receiver answers; log SW/HW/extension strings. */
+/** Step a: poll MON-VER every second until the receiver answers; log SW/HW/extension strings. */
 static void step_mon_ver(void)
 {
     for (int attempt = 1;; attempt++) {
@@ -312,6 +417,27 @@ static void step_mon_ver(void)
     }
 }
 
+/** Step b: UBX-CFG-RST hot start, controlled software reset (no ACK); wait for MON-VER again (500 ms polls, 10 s). */
+static bool step_reset(void)
+{
+    static const uint8_t rst[4] = {0x00, 0x00, 0x01, 0x00};   /* navBbrMask 0 (hot), resetMode 1, reserved */
+    int64_t t0 = now_ms();
+    ubx_send(0x06, 0x04, rst, 4);
+    pump_for(500);   /* receiver is going down */
+    while (now_ms() - t0 < RB_RESET_TIMEOUT_MS) {
+        uint32_t seen = s_rx.ver_seq;
+        ubx_send(0x0A, 0x04, NULL, 0);
+        int64_t end = now_ms() + 500;
+        while (now_ms() < end && s_rx.ver_seq == seen) pump(20);
+        if (s_rx.ver_seq != seen) {
+            ESP_LOGI(TAG, "receiver reset took %lld ms", (long long)(now_ms() - t0));
+            return true;
+        }
+    }
+    snprintf(s_reason, sizeof(s_reason), "no MON-VER within %d ms after CFG-RST", RB_RESET_TIMEOUT_MS);
+    return false;
+}
+
 /** Write the signal plan alone; accept a late ACK via VALGET read-back; then wait 2 s. Return rejected count. */
 static int step_plan(void)
 {
@@ -331,6 +457,34 @@ static int step_plan(void)
 #endif
 }
 
+/** Step c: signal plan, then all keys. True if every key was accepted. */
+static bool step_config(void)
+{
+    int rej = step_plan();
+    rej += write_keys(RTK_BASE_KEYS, RTK_BASE_KEYS_N);
+    if (rej) snprintf(s_reason, sizeof(s_reason), "%d key(s) rejected", rej);
+    else pump_for(500);
+    return rej == 0;
+}
+
+/** Step d: VALGET read-back of the plan and all keys. True only if all equal the table. */
+static bool step_verify_cfg(void)
+{
+    int bad = 0;
+#if RTK_HAS_PLAN
+    bad += verify_keys(&RTK_PLAN_KEY, 1);
+#endif
+    bad += verify_keys(RTK_BASE_KEYS, RTK_BASE_KEYS_N);
+    if (bad) snprintf(s_reason, sizeof(s_reason), "%d key(s) differ from the table", bad);
+    return bad == 0;
+}
+
+/** Step b': read back plan + all keys; return true if every key equals the table (mismatches are logged). */
+static bool step_verify_cfg_quiet(void)
+{
+    return step_verify_cfg();
+}
+
 /** Extract NAV-SVIN fields from the stored payload. */
 static void svin_fields(uint32_t *dur, uint32_t *acc, uint32_t *obs, uint8_t *valid, uint8_t *active)
 {
@@ -339,72 +493,124 @@ static void svin_fields(uint32_t *dur, uint32_t *acc, uint32_t *obs, uint8_t *va
     *valid = p[36]; *active = p[37];
 }
 
-/** Write fixed ECEF mode (RAM) from the NAV-SVIN mean position. Return true if all keys were accepted. */
+static void log_stats(uint32_t ms);
+
+/** Step e: start survey-in (MODE=0 alone, then min dur / acc limit / MODE=1) and verify NAV-SVIN active with a fresh duration. */
+static bool step_survey_start(void)
+{
+    if (write_keys(RTK_SVIN_START_KEYS, 1) || (pump_for(1500), 0) || write_keys(RTK_SVIN_START_KEYS + 1, RTK_SVIN_START_KEYS_N - 1)) {
+        snprintf(s_reason, sizeof(s_reason), "receiver rejected the survey-in settings");
+        return false;
+    }
+    int64_t t_mode1 = now_ms();
+    uint32_t seen = s_rx.svin_seq;
+    bool stale = false;
+    while (now_ms() - t_mode1 < RB_PHASE_TIMEOUT_MS) {
+        pump(20);
+        if (s_rx.svin_seq == seen) continue;
+        seen = s_rx.svin_seq;
+        uint32_t dur, acc, obs; uint8_t valid, active;
+        svin_fields(&dur, &acc, &obs, &valid, &active);
+        if (!active) continue;
+        uint32_t since = (uint32_t)((now_ms() - t_mode1) / 1000);
+        if (dur > since + 2) {   /* possibly a NAV-SVIN sent before the restart: keep looking until the window ends */
+            snprintf(s_reason, sizeof(s_reason), "NAV-SVIN dur=%lu s but MODE=1 only %lu s ago (old survey kept)", (unsigned long)dur,
+                     (unsigned long)since);
+            stale = true;
+            continue;
+        }
+        ESP_LOGI(TAG, "survey started: NAV-SVIN active dur=%lu s (%lu s after MODE=1)", (unsigned long)dur, (unsigned long)since);
+        return true;
+    }
+    if (!stale) snprintf(s_reason, sizeof(s_reason), "no NAV-SVIN with active=1 within %d ms", RB_PHASE_TIMEOUT_MS);
+    return false;
+}
+
+static int64_t s_fix_xyz[3];   /* written fixed position [0.1 mm] */
+static uint32_t s_fix_acc;     /* written position accuracy [0.1 mm] */
+static rtk_cfg_key_t s_fix_keys[9];
+
+/** Write fixed ECEF mode (RAM) from the NAV-SVIN mean position (also kept in s_fix_*). True if all keys were accepted. */
 static bool write_fixed_from_svin(void)
 {
     const uint8_t *p = s_rx.svin;
-    int32_t mx, my, mz; uint32_t acc;
-    memcpy(&mx, p + 12, 4); memcpy(&my, p + 16, 4); memcpy(&mz, p + 20, 4); memcpy(&acc, p + 28, 4);
-    rtk_cfg_key_t k[] = {
-        {RTK_KEY_TMODE_POS_TYPE_ID, RTK_KEY_TMODE_POS_TYPE_SZ, 0, "CFG_TMODE_POS_TYPE"},
-        {RTK_KEY_TMODE_ECEF_X_ID, RTK_KEY_TMODE_ECEF_X_SZ, (uint32_t)mx, "CFG_TMODE_ECEF_X"},
-        {RTK_KEY_TMODE_ECEF_X_HP_ID, RTK_KEY_TMODE_ECEF_X_HP_SZ, (uint32_t)(int32_t)(int8_t)p[24], "CFG_TMODE_ECEF_X_HP"},
-        {RTK_KEY_TMODE_ECEF_Y_ID, RTK_KEY_TMODE_ECEF_Y_SZ, (uint32_t)my, "CFG_TMODE_ECEF_Y"},
-        {RTK_KEY_TMODE_ECEF_Y_HP_ID, RTK_KEY_TMODE_ECEF_Y_HP_SZ, (uint32_t)(int32_t)(int8_t)p[25], "CFG_TMODE_ECEF_Y_HP"},
-        {RTK_KEY_TMODE_ECEF_Z_ID, RTK_KEY_TMODE_ECEF_Z_SZ, (uint32_t)mz, "CFG_TMODE_ECEF_Z"},
-        {RTK_KEY_TMODE_ECEF_Z_HP_ID, RTK_KEY_TMODE_ECEF_Z_HP_SZ, (uint32_t)(int32_t)(int8_t)p[26], "CFG_TMODE_ECEF_Z_HP"},
-        {RTK_KEY_TMODE_FIXED_POS_ACC_ID, RTK_KEY_TMODE_FIXED_POS_ACC_SZ, acc, "CFG_TMODE_FIXED_POS_ACC"},
-        {RTK_KEY_TMODE_MODE_ID, RTK_KEY_TMODE_MODE_SZ, 2, "CFG_TMODE_MODE"},
-    };
-    ESP_LOGI(TAG, "fixing base at ECEF cm X=%ld Y=%ld Z=%ld (+HP 0.1 mm %d/%d/%d)", (long)mx, (long)my, (long)mz,
+    int32_t m[3]; uint32_t acc;
+    memcpy(&m[0], p + 12, 4); memcpy(&m[1], p + 16, 4); memcpy(&m[2], p + 20, 4); memcpy(&acc, p + 28, 4);
+    static const uint32_t ids[9] = {RTK_KEY_TMODE_POS_TYPE_ID, RTK_KEY_TMODE_ECEF_X_ID, RTK_KEY_TMODE_ECEF_X_HP_ID,
+        RTK_KEY_TMODE_ECEF_Y_ID, RTK_KEY_TMODE_ECEF_Y_HP_ID, RTK_KEY_TMODE_ECEF_Z_ID, RTK_KEY_TMODE_ECEF_Z_HP_ID,
+        RTK_KEY_TMODE_FIXED_POS_ACC_ID, RTK_KEY_TMODE_MODE_ID};
+    static const uint8_t szs[9] = {RTK_KEY_TMODE_POS_TYPE_SZ, RTK_KEY_TMODE_ECEF_X_SZ, RTK_KEY_TMODE_ECEF_X_HP_SZ,
+        RTK_KEY_TMODE_ECEF_Y_SZ, RTK_KEY_TMODE_ECEF_Y_HP_SZ, RTK_KEY_TMODE_ECEF_Z_SZ, RTK_KEY_TMODE_ECEF_Z_HP_SZ,
+        RTK_KEY_TMODE_FIXED_POS_ACC_SZ, RTK_KEY_TMODE_MODE_SZ};
+    static const char *names[9] = {"CFG_TMODE_POS_TYPE", "CFG_TMODE_ECEF_X", "CFG_TMODE_ECEF_X_HP", "CFG_TMODE_ECEF_Y",
+        "CFG_TMODE_ECEF_Y_HP", "CFG_TMODE_ECEF_Z", "CFG_TMODE_ECEF_Z_HP", "CFG_TMODE_FIXED_POS_ACC", "CFG_TMODE_MODE"};
+    const uint32_t vals[9] = {0, (uint32_t)m[0], (uint32_t)(int32_t)(int8_t)p[24], (uint32_t)m[1], (uint32_t)(int32_t)(int8_t)p[25],
+        (uint32_t)m[2], (uint32_t)(int32_t)(int8_t)p[26], acc, 2};
+    for (int i = 0; i < 9; i++) s_fix_keys[i] = (rtk_cfg_key_t){ids[i], szs[i], vals[i], names[i]};
+    for (int i = 0; i < 3; i++) s_fix_xyz[i] = (int64_t)m[i] * 100 + (int8_t)p[24 + i];
+    s_fix_acc = acc;
+    ESP_LOGI(TAG, "fixing base at ECEF cm X=%ld Y=%ld Z=%ld (+HP 0.1 mm %d/%d/%d)", (long)m[0], (long)m[1], (long)m[2],
              (int8_t)p[24], (int8_t)p[25], (int8_t)p[26]);
-    return write_keys(k, sizeof(k) / sizeof(k[0])) == 0;
+    return write_keys(s_fix_keys, 9) == 0;
 }
 
-static void log_stats(uint32_t ms);
-
-/** Survey-in as run_survey(): stop when valid, or active and dur >= max time (then fix at the mean). True on success. */
-static bool step_survey(void)
+/** Step f: wait for survey end (valid, or active and dur >= max time), fix the base at the mean and verify the fixed mode. */
+static bool step_survey_end(void)
 {
-    ESP_LOGI(TAG, "survey-in: until valid (<= %lu x0.1mm) or %lu s", (unsigned long)RTK_SVIN_ACC_LIMIT_01MM,
-             (unsigned long)RTK_SVIN_MAX_TIME_S);
-    /* TMODE_MODE=0 alone first (restarts a running survey), then min dur / acc limit / MODE=1 */
-    if (write_keys(RTK_SVIN_START_KEYS, 1) || (pump_for(300), 0) ||
-        write_keys(RTK_SVIN_START_KEYS + 1, RTK_SVIN_START_KEYS_N - 1)) {
-        ESP_LOGE(TAG, "receiver rejected the survey-in settings");
-        return false;
-    }
+    ESP_LOGI(TAG, "survey-in: until valid (<= %lu x0.1mm) or %lu s", (unsigned long)RTK_SVIN_ACC_LIMIT_01MM, (unsigned long)RB_SVIN_MAX_S);
     int64_t started = now_ms(), last_log = 0;
     for (;;) {
         uint32_t seen = s_rx.svin_seq;
         int64_t end = now_ms() + 3000;
         while (now_ms() < end && s_rx.svin_seq == seen) pump(20);
-        if (s_rx.svin_seq == seen) {
-            ESP_LOGE(TAG, "no NAV-SVIN message");
-            log_stats((uint32_t)(now_ms() - started));
-            return false;
-        }
+        if (s_rx.svin_seq == seen) { snprintf(s_reason, sizeof(s_reason), "no NAV-SVIN message for 3 s"); return false; }
         uint32_t dur, acc, obs; uint8_t valid, active;
         svin_fields(&dur, &acc, &obs, &valid, &active);
         int64_t now = now_ms();
         if (now - last_log >= 5000) {
-            ESP_LOGI(TAG, "NAV-SVIN dur=%lu s obs=%lu meanAcc=%lu.%04lu m active=%u valid=%u", (unsigned long)dur,
-                     (unsigned long)obs, (unsigned long)(acc / 10000), (unsigned long)(acc % 10000), active, valid);
+            ESP_LOGI(TAG, "NAV-SVIN dur=%lu s obs=%lu meanAcc=%lu.%04lu m active=%u valid=%u", (unsigned long)dur, (unsigned long)obs,
+                     (unsigned long)(acc / 10000), (unsigned long)(acc % 10000), active, valid);
             last_log = now;
         }
-        if (valid) {
-            ESP_LOGI(TAG, "survey valid after %lu s: base is in fixed mode", (unsigned long)dur);
-            return true;
-        }
-        if (active && dur >= RTK_SVIN_MAX_TIME_S) {
-            ESP_LOGI(TAG, "survey time limit reached (%lu s)", (unsigned long)dur);
-            return write_fixed_from_svin();
-        }
-        if (!active && (now - started) > (int64_t)RTK_SVIN_START_TIMEOUT_S * 1000) {
-            ESP_LOGE(TAG, "survey did not start (no fix?)");
-            return false;
+        if (valid) { ESP_LOGI(TAG, "survey valid after %lu s", (unsigned long)dur); break; }
+        if (active && dur >= RB_SVIN_MAX_S && obs < RB_SVIN_MAX_S / 2) {   /* mean not usable yet (no fix after the reset): wait */
+            if (now - last_log < 1000) ESP_LOGW(TAG, "survey time reached but only %lu observations: waiting", (unsigned long)obs);
+        } else if (active && dur >= RB_SVIN_MAX_S) { ESP_LOGI(TAG, "survey time limit reached (%lu s, %lu observations)", (unsigned long)dur, (unsigned long)obs); break; }
+        if ((!active || obs == 0) && (now - started) > (int64_t)RTK_SVIN_START_TIMEOUT_S * 1000) {
+            snprintf(s_reason, sizeof(s_reason), "survey inactive or no observations after %d s (no fix?)", RTK_SVIN_START_TIMEOUT_S); return false;
         }
     }
+    /* always fix at the mean (also after "valid"): one deterministic end state, MODE=2 */
+    if (!write_fixed_from_svin()) { snprintf(s_reason, sizeof(s_reason), "receiver rejected the fixed position"); return false; }
+    pump_for(300);
+    int bad = verify_keys(s_fix_keys, 9);
+    if (bad) { snprintf(s_reason, sizeof(s_reason), "%d fixed-mode key(s) differ on read-back", bad); return false; }
+    /* NAV-SVIN must report active=0, RTCM 1005 must carry the written position (+-1 unit of 0.1 mm) */
+    uint32_t svin_seen = s_rx.svin_seq, r_seen = s_rx.r1005_seq;
+    bool svin_off = false;
+    int64_t t0 = now_ms();
+    while (now_ms() - t0 < RB_PHASE_TIMEOUT_MS) {
+        pump(20);
+        if (s_rx.svin_seq != svin_seen) {
+            svin_seen = s_rx.svin_seq;
+            uint32_t dur, acc, obs; uint8_t valid, active;
+            svin_fields(&dur, &acc, &obs, &valid, &active);
+            svin_off = !active;
+        }
+        if (s_rx.r1005_seq != r_seen) {
+            r_seen = s_rx.r1005_seq;
+            int64_t d0 = s_rx.r1005_xyz[0] - s_fix_xyz[0], d1 = s_rx.r1005_xyz[1] - s_fix_xyz[1], d2 = s_rx.r1005_xyz[2] - s_fix_xyz[2];
+            if (d0 >= -1 && d0 <= 1 && d1 >= -1 && d1 <= 1 && d2 >= -1 && d2 <= 1) {
+                if (!svin_off) { snprintf(s_reason, sizeof(s_reason), "NAV-SVIN still active=1 in fixed mode"); return false; }
+                ESP_LOGI(TAG, "fixed base ECEF [0.1 mm] X=%lld Y=%lld Z=%lld, 1005 matches (diff %lld/%lld/%lld)",
+                         (long long)s_fix_xyz[0], (long long)s_fix_xyz[1], (long long)s_fix_xyz[2], (long long)d0, (long long)d1, (long long)d2);
+                return true;
+            }
+            ESP_LOGW(TAG, "1005 differs from written position: diff %lld/%lld/%lld x0.1mm", (long long)d0, (long long)d1, (long long)d2);
+        }
+    }
+    snprintf(s_reason, sizeof(s_reason), "no matching RTCM 1005 within %d ms", RB_PHASE_TIMEOUT_MS);
+    return false;
 }
 
 /* ---------------------------------------------------------------- run state */
@@ -456,10 +662,32 @@ static void log_stats(uint32_t ms)
     memset(&s_iv, 0, sizeof(s_iv));
 }
 
-/** Monitor the stream with periodic stats; return when the receiver seems reset (silence / no NAV-PVT for 5 s). */
+/** Check the RTCM counts of the interval that just ended against the table (types with rate > 0). Return number of bad types. */
+static int check_rtcm_interval(uint32_t ms)
+{
+    const uint32_t epoch_ms = table_value("CFG_RATE_MEAS", 1000) * table_value("CFG_RATE_NAV", 1);
+    static const char pfx[] = "CFG_MSGOUT_RTCM_3X_TYPE";
+    int bad = 0;
+    for (size_t i = 0; i < RTK_BASE_KEYS_N; i++) {
+        const rtk_cfg_key_t *k = &RTK_BASE_KEYS[i];
+        if (k->value == 0 || strncmp(k->name, pfx, sizeof(pfx) - 1) != 0) continue;
+        uint32_t type = (uint32_t)atoi(k->name + sizeof(pfx) - 1), cnt = 0;
+        for (int j = 0; j < RB_CNT_SLOTS; j++) if (s_iv.rtcm[j].cnt && s_iv.rtcm[j].id == type) cnt = s_iv.rtcm[j].cnt;
+        /* expect >= 0.8 * interval / (epoch * divisor) */
+        if ((uint64_t)cnt * 10u * epoch_ms * k->value < (uint64_t)8u * ms) {
+            ESP_LOGW(TAG, "RTCM %lu: %lu frames in %lu ms (expected >= %lu)", (unsigned long)type, (unsigned long)cnt, (unsigned long)ms,
+                     (unsigned long)((uint64_t)8u * ms / (10u * epoch_ms * k->value)));
+            bad++;
+        }
+    }
+    return bad;
+}
+
+/** Monitor the stream with periodic stats and RTCM checks; return when the receiver seems reset or 2 bad intervals in a row. */
 static void run_monitor(void)
 {
     int64_t t0 = now_ms(), last_stats = t0;
+    int bad_iv = 0;
     s_rx.pvt_ms = t0; s_rx.rx_ms = t0;
     memset(&s_iv, 0, sizeof(s_iv));
     for (;;) {
@@ -468,35 +696,53 @@ static void run_monitor(void)
         if (now - s_rx.rx_ms > RB_SILENCE_MS) { ESP_LOGW(TAG, "no bytes from the receiver for 5 s: restarting sequence"); return; }
         if (now - s_rx.pvt_ms > RB_SILENCE_MS) { ESP_LOGW(TAG, "bytes arrive but no NAV-PVT for 5 s (receiver reset?): restarting sequence"); return; }
         if (now - last_stats >= CONFIG_ADUM_RTK_BASE_STATS_S * 1000) {
-            log_stats((uint32_t)(now - last_stats));
+            uint32_t ms = (uint32_t)(now - last_stats);
+            int bad = check_rtcm_interval(ms);
+            if (s_rx.pvt_ok && s_rx.pvt[20] != 5) ESP_LOGW(TAG, "NAV-PVT fixType=%u, expected 5 (time only) in fixed base mode", s_rx.pvt[20]);
+            log_stats(ms);
             last_stats = now;
+            bad_iv = bad ? bad_iv + 1 : 0;
+            if (bad_iv >= 2) { ESP_LOGE(TAG, "monitor FAIL (RTCM output low in 2 consecutive intervals): restarting sequence"); return; }
         }
     }
 }
 
-/** Full sequence a..f; returns when a restart is needed. */
+static bool s_ready;          /* BASE READY reached in this session */
+static bool s_force_reset;    /* next session must start with CFG-RST (fallback after a d/e failure) */
+static unsigned s_fails;      /* consecutive failed sessions */
+
+/** Full session a..g; returns when a restart is needed (any failure goes back to step a). */
 static void run_session(void)
 {
+    int64_t t_sess = now_ms(), t;
+    s_ready = false;
     uart_flush_input(RB_UART);
     s_fr.mode = FR_IDLE;
     ESP_LOGI(TAG, "step a: MON-VER");
-    step_mon_ver();
-    ESP_LOGI(TAG, "step b: signal plan");
-    int rejected = step_plan();
-    ESP_LOGI(TAG, "step c: %d keys", RTK_BASE_KEYS_N);
-    rejected += write_keys(RTK_BASE_KEYS, RTK_BASE_KEYS_N);
-    if (rejected) {
-        ESP_LOGE(TAG, "receiver rejected %d key(s): no survey-in, monitoring only", rejected);
+    t = now_ms(); step_mon_ver(); step_result('a', true, t);
+    bool need_cfg = true;
+    if (s_force_reset || s_fails >= 2) {
+        ESP_LOGW(TAG, "path: reset fallback (%s)", s_force_reset ? "d/e failed before" : "2nd failed session");
+        s_force_reset = false;
+        t = now_ms(); if (!step_result('b', step_reset(), t)) return;
+        s_err_ubx = s_err_rtcm = s_err_nmea = s_err_len = 0;   /* count errors from the reset on */
     } else {
-        ESP_LOGI(TAG, "plan + %d keys: all ACKed", RTK_BASE_KEYS_N);
-        pump_for(2000);
-        ESP_LOGI(TAG, "step d: survey-in");
-        if (!step_survey()) {
-            ESP_LOGE(TAG, "survey failed: retrying from step a");
-            return;
-        }
+        t = now_ms();
+        need_cfg = !step_verify_cfg_quiet();
+        ESP_LOGI(TAG, "path: %s", need_cfg ? "config written" : "config already OK, no reset");
+        step_result('b', true, t);   /* b' = read-back of all keys */
     }
-    ESP_LOGI(TAG, "step e: monitoring, stats every %d s", CONFIG_ADUM_RTK_BASE_STATS_S);
+    if (need_cfg) {
+        t = now_ms(); if (!step_result('c', step_config(), t)) { s_force_reset = true; return; }
+        t = now_ms(); if (!step_result('d', step_verify_cfg(), t)) { s_force_reset = true; return; }
+    }
+    t = now_ms(); if (!step_result('e', step_survey_start(), t)) { s_force_reset = true; return; }
+    t = now_ms(); if (!step_result('f', step_survey_end(), t)) return;
+    s_ready = true;
+    ESP_LOGI(TAG, "BASE READY ECEF [0.1 mm] X=%lld Y=%lld Z=%lld, accuracy %lu.%04lu m, %lld ms since session start",
+             (long long)s_fix_xyz[0], (long long)s_fix_xyz[1], (long long)s_fix_xyz[2], (unsigned long)(s_fix_acc / 10000),
+             (unsigned long)(s_fix_acc % 10000), (long long)(now_ms() - t_sess));
+    ESP_LOGI(TAG, "step g: monitoring, stats every %d s", CONFIG_ADUM_RTK_BASE_STATS_S);
     run_monitor();
 }
 
@@ -523,11 +769,19 @@ static void rtk_base_task(void *arg)
     ESP_ERROR_CHECK(uart_param_config(RB_UART, &cfg));
     ESP_ERROR_CHECK(uart_set_pin(RB_UART, CONFIG_ADUM_RTK_BASE_TX_PIN, CONFIG_ADUM_RTK_BASE_RX_PIN, UART_PIN_NO_CHANGE,
                                  UART_PIN_NO_CHANGE));
+#if defined(CONFIG_ADUM_RTK_BASE_TEST_SURVEY_MAX_S) && CONFIG_ADUM_RTK_BASE_TEST_SURVEY_MAX_S > 0
+    ESP_LOGW(TAG, "TEST survey max %d s", CONFIG_ADUM_RTK_BASE_TEST_SURVEY_MAX_S);
+#endif
     ESP_LOGI(TAG, "UART1 %d bd, TX=GPIO%d RX=GPIO%d, %lu keys + plan", CONFIG_ADUM_RTK_BASE_BAUD,
              CONFIG_ADUM_RTK_BASE_TX_PIN, CONFIG_ADUM_RTK_BASE_RX_PIN, (unsigned long)RTK_BASE_KEYS_N);
+    static const uint32_t backoff_s[] = {2, 5, 10, 30};   /* retry delays; last value stays */
+    unsigned fails = 0;
     for (;;) {
         run_session();
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        s_fails = s_ready ? 1 : s_fails + 1; fails = s_fails;
+        uint32_t d = backoff_s[fails - 1 < 3 ? fails - 1 : 3];
+        ESP_LOGW(TAG, "session ended, retry from step a in %lu s", (unsigned long)d);
+        vTaskDelay(pdMS_TO_TICKS(d * 1000));
     }
 }
 

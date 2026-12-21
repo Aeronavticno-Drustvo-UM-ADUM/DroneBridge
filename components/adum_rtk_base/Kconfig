@@ -34,4 +34,10 @@ menu "ADUM RTK base station"
         default n
         depends on ADUM_RTK_BASE
 
+    config ADUM_RTK_BASE_TEST_SURVEY_MAX_S
+        int "TEST ONLY: override survey max time [s] (0 = use rtk_base.toml value)"
+        default 0
+        range 0 3600
+        depends on ADUM_RTK_BASE
+
 endmenu

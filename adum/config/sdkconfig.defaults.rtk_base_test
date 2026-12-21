@@ -1,0 +1,2 @@
+# TEST ONLY: short survey so a full session reaches BASE READY in ~15 s
+CONFIG_ADUM_RTK_BASE_TEST_SURVEY_MAX_S=5
