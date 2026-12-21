@@ -174,14 +174,12 @@ def heartbeat(node: str) -> bytes:
 def open_port(dev: str) -> serial.Serial:
     """Open a node data port with DTR and RTS low.
 
-    On the C3 USB-Serial/JTAG, DTR/RTS drive GPIO9 and reset: pyserial's default (both asserted on open)
-    resets the chip into the ROM bootloader. Opening with both low leaves the running firmware alone.
+    On the C3 USB-Serial/JTAG, DTR/RTS drive GPIO9 and reset (RTS=1 with DTR=0 = reset). Linux raises both on
+    open (harmless); clearing RTS before DTR never passes the reset state, so the running firmware is left alone.
     """
-    s = serial.Serial()
-    s.port, s.baudrate, s.timeout, s.write_timeout = dev, 460800, 0.005, 1
+    s = serial.Serial(dev, 460800, timeout=0.005, write_timeout=1)
+    s.rts = False   # RTS first: DTR=0 with RTS=1 resets the chip (tested 2026-12-21)
     s.dtr = False
-    s.rts = False
-    s.open()
     return s
 
 

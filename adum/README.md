@@ -26,8 +26,9 @@ Variants: `c3_usb` (data over native USB, `config_defaults/sdkconfig.defaults.US
 
 ## ESP32-C3 USB facts (found 2026-12-21)
 - Boards: ESP32-C3 rev 0.4, 4 MB embedded flash; firmware image header says 2 MB (upstream default), works.
-- On the USB-Serial/JTAG port, DTR/RTS drive reset and GPIO9. pyserial's default open (both asserted) puts the chip
-  into the ROM bootloader. Open data ports with DTR and RTS low (`link_test.open_port`).
+- On the USB-Serial/JTAG port, DTR/RTS drive reset and GPIO9. RTS=1 with DTR=0 = reset. Linux raises
+  both on open (no reset); then clear RTS first, then DTR (`link_test.open_port`, `usb_log.py`). Clearing DTR first resets
+  the chip (pyserial's dtr=False/rts=False before open does that).
 - After the ROM USB bootloader ran, an RTS reset leaves the chip in download mode (`waiting for download`).
   Restart with a watchdog reset: `esptool --before default-reset --after watchdog-reset chip-id` (used by
   `flash_node.py --reset` and `link_test.py --reset`). No BOOT button needed as long as the firmware keeps USB alive

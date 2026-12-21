@@ -43,11 +43,11 @@ def main() -> None:
     ap.add_argument("--duration", type=float, default=0, help="seconds (0 = until Ctrl-C)")
     ap.add_argument("--out", type=Path)
     a = ap.parse_args()
-    s = serial.Serial()
-    s.port, s.baudrate, s.timeout = resolve_port(a.target), 460800, 0.2
-    s.dtr = False
+    # C3 USB-Serial/JTAG: the kernel raises DTR+RTS on open (no reset). Drop RTS first, then DTR: the other
+    # order passes DTR=0/RTS=1 = chip reset (tested 2026-12-21).
+    s = serial.Serial(resolve_port(a.target), 460800, timeout=0.2)
     s.rts = False
-    s.open()
+    s.dtr = False
     if a.out:
         a.out.parent.mkdir(parents=True, exist_ok=True)
     out = a.out.open("w") if a.out else None
