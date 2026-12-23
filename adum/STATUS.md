@@ -25,15 +25,19 @@
 - `l` explained: GND counts robot→base ESP-NOW seq gaps (`main/db_esp_now.c:354`), cumulative; jumps to ≈ robot packet count after a base restart (new peer starts at seq 0). Real losses only at range (-73 dBm: ~1 per few s).
 
 ## Current system
+Change 2026-12-23: robot GNSS is now u-blox ZED-F9P (HPG 1.32) instead of UM626N. F9P set with `f9p_rover_cfg.py --apply` (RAM+BBR+Flash, read back OK): GPS L1C/A+L2C, GAL E1+E5b, BDS B1I+B2I; GLONASS/QZSS/SBAS off; 10 Hz NAV-PVT (+HPPOSLLH/STATUS/RELPOSNED) on F9P UART1 115200 8N1, RTCM3 in; correction timeout 60 s. Base `rtk_base.toml` switched to F9P profile (plan 6, GPS L1+L2C, GAL E1, BDS B1I; L5/E5a/B2a off), base flashed `--fw-only` (position kept), receiver config verified by base ("config already OK"). Outdoor RTK with F9P not yet tested.
+
 | Node | Board | Firmware | Function |
 |---|---|---|---|
 | base (GND) | C3 `F0:9E:9E:AD:6D:94` | `c3_base` d53da5e | X20P on UART1 GPIO1/0 (115200, auto-baud), RAM config `adum/nodes/rtk_base.toml`; position stored in NVS `adum_rtk/base_pos` (outside survey 14:58, 2.9 m; moved antenna → `flash_node.py base --resurvey`); CRC-valid RTCM → GPS_RTCM_DATA → ESP-NOW (1005/1074/1094/1124 at 1 Hz). USB = data port + ESP log; GNSS tunnel compid 220 |
 | robot (AIR) | C3 `1C:DB:D4:EA:CC:D0` | `c3_rover` d53da5e | GPS_RTCM_DATA → reassembly, CRC24Q, stale 2 s → UART0 TX=GPIO10/RX=8 115200 → UM626N (binary NAV-PVT mode); NAV-PVT parsed (10 Hz); STATUSTEXT RV/RP/RA/RL/RT every 2 s → base. UART1 = MAVLink to robot computer (pins 21/20 ASSUMPTION, owner to confirm). Console USB; GNSS tunnel compid 221 |
 
 Telemetry lines: `RV` fix/carrSoln (FIX/FLT/NONE)/d=diffSoln (unreliable)/sv/hAcc/vAcc m/pDOP/PVT age s/PVT Hz; `RP` lat/lon deg, hMSL m; `RA` per RTCM type age of last frame sent to rover s; `RL` per 2 s: frames, crc, incomplete, stale, uart_full, q_full, max gap s, ra/rg RSSI dBm (robot rx / base rx), l base lost pkts (cumulative); `RT` TX probe sent/replies/last reply, uptime s.
-Tools (`adum/tools/`, one port owner at a time): `flash_node.py <node> [--fw-only|--nvs-only|--resurvey|--reset]`, `build_fw.sh <variant>` (one at a time), `usb_log.py`, `robot_telem.py`, `walk_log.py` (field test: live status line + raw/jsonl/status.csv/events.log, notes via Enter), `rtcm_rx_check.py`, `gnss_tunnel.py` (owns base USB; 4101 base X20P, 4102 rover; use `--fixed-baud` with tools that open at another baud), `rtcm_outage.py` (needs tunnel; X20P RTCM off/on in RAM: `--lead --outage --cycles --after --fix-log tunnel.log`, restores on Ctrl-C/SIGTERM). Base RTCM quality: fixme `esp32/tools/rtcm_quality.py rfc2217://localhost:4101`.
+Tools (`adum/tools/`, one port owner at a time): `f9p_rover_cfg.py [--apply]` (rover F9P config via tunnel 4102), `flash_node.py <node> [--fw-only|--nvs-only|--resurvey|--reset]`, `build_fw.sh <variant>` (one at a time), `usb_log.py`, `robot_telem.py`, `walk_log.py` (field test: live status line + raw/jsonl/status.csv/events.log, notes via Enter), `rtcm_rx_check.py`, `gnss_tunnel.py` (owns base USB; 4101 base X20P, 4102 rover; use `--fixed-baud` with tools that open at another baud), `rtcm_outage.py` (needs tunnel; X20P RTCM off/on in RAM: `--lead --outage --cycles --after --fix-log tunnel.log`, restores on Ctrl-C/SIGTERM). Base RTCM quality: fixme `esp32/tools/rtcm_quality.py rfc2217://localhost:4101`.
 
 ## Parked
+- With F9P: rover TX probe (`$CFGNMEA`, Unicore) never gets a reply (expected, u-blox); `RV` STATUSTEXT truncated at 50 chars when there is no fix (age/Hz fields lost).
+- F9P `CFG_NAVSPG_CONSTR_DGNSSTO` = 60 s vs robot stale limit 2 s; option: lower it. Optional: RXM-RTCM on UART1, drop unused HPPOSLLH/STATUS/RELPOSNED.
 - Robot telemetry is a 2 s snapshot: short events (flip, brief FLOAT) fall between samples. Option: robot sends worst-of-2 s (min sv, max hAcc, any non-FIX).
 - `l` first-packet artefact after base restart: fix option = first-packet init in `main/db_esp_now.c` (upstream code, guarded hook), not applied.
 - `gnss_tunnel.py` restarted while old instance still alive → "Address already in use" in serve threads, process keeps running without TCP ports: wait for old one to exit.

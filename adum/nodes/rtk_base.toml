@@ -38,7 +38,9 @@ min_satellites = 3             # minimum satellites for a navigation solution
 # ---------------------------------------------------------------- constellations and signals
 # THESE SETTINGS DEPEND ON THE ROVER. Only signals that BOTH receivers track help RTK; other signals
 # only cost bandwidth, and a signal the rover needs but the base does not send slows the fix a lot.
-# Current profile: **UM626N rover** (L1/L5 receiver: GPS L1/L5, Galileo E1/E5a, BeiDou B1I/B2a).
+# Current profile (2026-12-23): **ZED-F9P rover** (adum/tools/f9p_rover_cfg.py: GPS L1/L2C, GAL E1/E5b, BDS B1I/B2I;
+# GLONASS/QZSS/SBAS off). Common signals: GPS L1C/A+L2C, GAL E1, BDS B1I -> only these are on below.
+# Previous profile: UM626N rover (GPS L1/L5, GAL E1/E5a, BDS B1I/B2a): l5, e5a, b2a = true, l2c = false.
 # Tested 2026-12-20 (um626n/docs/UM626N_reference.md §13.10): with this profile the rover re-fixes in ~3 s,
 # GPS+BeiDou alone in 2.8 s (51 s with the X20P default plan, where BeiDou B1I is missing).
 #
@@ -66,22 +68,22 @@ plan = 6        # CFG_SIGNAL_PLAN: 2 = SP2 (default), 6 = SP6, 1 = SP1. Written 
 [constellations.gps]
 enabled = true
 l1ca = true
-l2c = false     # UM626N has no L2; off = smaller RTCM 1074
-l5 = true       # GPS L5 is flagged "unhealthy" (pre-operational) and not used by the base itself; it is still sent
+l2c = true      # F9P tracks L2C (UM626N profile: false)
+l5 = false      # F9P has no L5 (UM626N profile: true). L5 is flagged "unhealthy" (pre-operational), not used by the base itself
 
 [constellations.galileo]
 enabled = true
 e1 = true
-e5a = true
+e5a = false     # F9P has no E5a (UM626N profile: true); F9P E5b is not in any X20P plan
 e5b = false     # not in any X20P plan
 e6 = false      # UM626N has no E6 (also not in plan 6)
 
 [constellations.beidou]
 enabled = true
-b1 = true       # B1I: the BeiDou L1 signal the UM626N uses (needs plan 6 or 1)
+b1 = true       # B1I: the BeiDou L1 signal the F9P and UM626N use (needs plan 6 or 1)
 b1c = false     # must be off, otherwise RTCM 1124 carries B1C instead of B1I
 b2 = false      # B2I: not in any X20P plan
-b2a = true
+b2a = false     # F9P has no B2a (UM626N profile: true); F9P B2I is not in any X20P plan
 b3 = false      # UM626N has no B3I (also not in plan 6)
 
 [constellations.glonass]
