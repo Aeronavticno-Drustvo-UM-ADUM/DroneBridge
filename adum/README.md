@@ -67,6 +67,9 @@ uv run adum/tools/walk_log.py          # live status per 2 s (RTK mode, hAcc, RT
 uv run adum/tools/gnss_tunnel.py base --fixed-baud > <dir>/tunnel.log &   # then, while it runs:
 uv run adum/tools/rtcm_outage.py --lead 30 --outage 30 --cycles 3 --after 30 --fix-log <dir>/tunnel.log
 #   X20P RTCM output off/on (RAM); on-phase extends until the rover is FIX again; restores on Ctrl-C/SIGTERM
+uv run adum/tools/rover_ant_check.py --label <antenna> [--duration 30]   # needs gnss_tunnel.py running (rover 4102)
+#   UM626N antenna check: rover UART1 -> NMEA in RAM (NAV-PVT stops until rover power cycle); ANTSTAT, CN0 per
+#   signal, SV, HDOP, GST -> adum/results/rover_ant/<label>_<UTC>/: raw.bin, summary.json (report 2026-12-24 in docs/)
 ```
 Both own the base USB (walk_log directly, rtcm_outage through the tunnel): never run them at the same time.
 

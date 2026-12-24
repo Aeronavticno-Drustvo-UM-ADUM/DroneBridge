@@ -1,4 +1,4 @@
-# STATUS (2026-12-21 15:30 UTC)
+# STATUS (2026-12-24 15:45 UTC)
 
 ## Context
 - ADUM ESP-NOW link: base (GND) → robot (AIR) RTCM; robot computer → aircraft (AIR, INAV) ADUM_GPS_PVT (inav `lib/main/MAVLink/adum.xml`, msg 13000); telemetry robot/aircraft → GS.
@@ -24,8 +24,12 @@
 - Tunnels: rover (4102) and base (4101) both used with RTCM flowing (RL f8 c0 during passthrough) → former item "tunnel RTCM check" done.
 - `l` explained: GND counts robot→base ESP-NOW seq gaps (`main/db_esp_now.c:354`), cumulative; jumps to ≈ robot packet count after a base restart (new peer starts at seq 0). Real losses only at range (-73 dBm: ~1 per few s).
 
+## Results 2026-12-24 (outdoor, UM626N rover, antenna A/B, `adum/tools/rover_ant_check.py`, 30 s each, 15:38-15:42 UTC)
+- Robot GNSS back to UM626N (owner). Median CN0 all signals: F9P antenna 41, original repaired 37, patch 34 dB-Hz; L5-band 37-40 / 34-35 / 29-30. ANTSTAT 0,0 all. Verdict: F9P antenna best (L1+L5, owner: L5 supported), repaired original usable (repair OK, L5 band 3-5 dB below F9P antenna), patch weakest. Report `adum/docs/rover_antenna_ab_20261224.md`, data `adum/results/rover_ant/`.
+- Open: base still F9P signal profile (L2C on, L5/E5a/B2a off) → must go back to UM626N profile (firmware, `rtk_base.toml`). Base X20P lost all satellites 15:34:01 (session restarts, step f fail); cause unknown (antenna moved? or item 2).
+
 ## Current system
-Change 2026-12-23: robot GNSS is now u-blox ZED-F9P (HPG 1.32) instead of UM626N. F9P set with `f9p_rover_cfg.py --apply` (RAM+BBR+Flash, read back OK): GPS L1C/A+L2C, GAL E1+E5b, BDS B1I+B2I; GLONASS/QZSS/SBAS off; 10 Hz NAV-PVT (+HPPOSLLH/STATUS/RELPOSNED) on F9P UART1 115200 8N1, RTCM3 in; correction timeout 60 s. Base `rtk_base.toml` switched to F9P profile (plan 6, GPS L1+L2C, GAL E1, BDS B1I; L5/E5a/B2a off), base flashed `--fw-only` (position kept), receiver config verified by base ("config already OK"). Outdoor RTK with F9P not yet tested.
+Change 2026-12-24: robot GNSS back to UM626N (see Results 2026-12-24); base still F9P profile. Change 2026-12-23: robot GNSS was u-blox ZED-F9P (HPG 1.32) instead of UM626N. F9P set with `f9p_rover_cfg.py --apply` (RAM+BBR+Flash, read back OK): GPS L1C/A+L2C, GAL E1+E5b, BDS B1I+B2I; GLONASS/QZSS/SBAS off; 10 Hz NAV-PVT (+HPPOSLLH/STATUS/RELPOSNED) on F9P UART1 115200 8N1, RTCM3 in; correction timeout 60 s. Base `rtk_base.toml` switched to F9P profile (plan 6, GPS L1+L2C, GAL E1, BDS B1I; L5/E5a/B2a off), base flashed `--fw-only` (position kept), receiver config verified by base ("config already OK"). Outdoor RTK with F9P not yet tested.
 
 | Node | Board | Firmware | Function |
 |---|---|---|---|
