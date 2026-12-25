@@ -45,6 +45,14 @@ Id = MAVLink system id, `id` in `nodes.toml`, stored in the node NVS (`adum_id`)
 Add a robot: new `[nodes.robot2]` with its own `usb_serial` and `id = 102`, flash; select it with `gnss_tunnel.py --rover robot2`,
 `walk_log.py --robot robot2`. Every node reports every 2 s how it receives every other node (`LK` lines, component `adum_node`).
 
+## Reading the tools
+On a terminal all tools print plain words. Start with `uv run adum/tools/robot_telem.py`: live screen with every robot, base and radio
+link (Ctrl-C ends, last view stays). Coded lines for debugging or scripts: `robot_telem.py --lines`, `gnss_tunnel.py --lines`,
+`usb_log.py --full`; `gnss_tunnel.py` and `usb_log.py` also print them when the output is redirected (`rtcm_outage.py --fix-log`
+needs that). Recorded files keep their format. `flash_node.py --verbose` shows commands and esptool output; `build_fw.sh` writes its output
+to `adum/build/<variant>.log`. Wording and decoding: `tools/telem_view.py`.
+RSSI words (ASSUMPTION, own field tests): good >= -70 dBm, ok >= -80, weak >= -88, else bad.
+
 ## Base start-up time
 No fixed delay: the base is configured ~3 s after boot and goes to `READY` (RTCM on) as soon as the X20P has a satellite solution.
 Until then `adum_ctl.py status` shows `WAIT-SAT` (receiver OK, no RTCM, no receiver reset, no time limit).

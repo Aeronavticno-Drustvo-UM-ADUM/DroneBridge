@@ -9,8 +9,7 @@ Usage: uv run adum/tools/walk_log.py [node|port, default gnd = PC dongle] [--out
   Type a note + Enter at any time (e.g. "at gate") -> stored as a MARK with time and position. Ctrl-C ends the test.
 
 Reads the PC dongle USB port (DTR/RTS low, no reset; nothing else may hold the port, e.g. gnss_tunnel.py).
-One status line per robot telemetry cycle (2 s):
-  time | RTK mode | hAcc | satellites | RTCM age per type (s since last frame) + frames | link RSSI robot/base + rating | distance to base | warnings
+Live screen: robot, base and radio links in words, distance to the base, warnings, last events (redirected: text blocks).
 Files in <out> (default adum/results/rtk_rover/walk_<UTC>/), written continuously (flushed per line):
   raw.bin          every byte received on the port
   telemetry.jsonl  every robot STATUSTEXT line, parsed (robot_telem.parse_line)
@@ -38,9 +37,9 @@ from pathlib import Path
 import serial
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from adum_ctl import parse_lk
-from robot_telem import PREFIXES, extract, parse_line
+from robot_telem import PREFIXES, extract
 from usb_log import ANSI, LINE, node_id, resolve_port
+from telem_view import LiveView, Screen, parse_line, parse_lk, rssi_words
 
 ROOT = Path(__file__).resolve().parents[2]
 NO_DATA_S = 5.0
@@ -104,12 +103,16 @@ def main() -> None:
     cw.writeheader()
 
     t0 = time.monotonic()
+    view = LiveView("WALK TEST")
+    screen = Screen(prompt="Note (type + Enter to mark this spot): ")
 
     def event(msg: str, color: str = "") -> None:
         line = f"{utc()[11:19]} {msg}"
         ev.write(f"{utc()} {msg}\n")
         ev.flush()
-        print(f"{color}{B}>> {line}{N}", flush=True)
+        view.event(f"{color}{msg}{N}")
+        if not screen.tty:
+            print(line, flush=True)
 
     notes: list = []
     threading.Thread(target=lambda: [notes.append(x.strip()) for x in sys.stdin], daemon=True).start()
@@ -126,7 +129,6 @@ def main() -> None:
              "max_gap_s": 0.0, "rssi_robot_min": None, "rssi_base_min": None, "max_dist_m": {}, "outages": 0,
              "max_outage_s": 0.0, "marks": 0}
     end = t0 + a.duration if a.duration else None
-    print(f"{B}walk_log{N}: {s.port} -> {out}\nType a note + Enter to mark a spot. Ctrl-C to stop.\n", flush=True)
     event("START")
     try:
         while end is None or time.monotonic() < end:
@@ -136,6 +138,7 @@ def main() -> None:
                 n = notes.pop(0)
                 rp = cur.get("RP", {})
                 stats["marks"] += 1
+                screen.reset_prompt()
                 event(f"MARK '{n}' mode={mode} lat={rp.get('lat_deg')} lon={rp.get('lon_deg')}", Y)
             if data:
                 raw.write(data)
@@ -144,6 +147,7 @@ def main() -> None:
                 frames, rest = extract(buf)
                 text = (text + rest)[-8192:]
                 for sysid, _compid, _sev, t in frames:
+                    view.feed(sysid, t, now)
                     if t.startswith("LK") and sysid == robot:
                         for peer, rssi, _lost, _exp in parse_lk(t):
                             if peer == base_id:
@@ -167,7 +171,7 @@ def main() -> None:
                     last_rx = now
                     cur[d["kind"]] = d
                     if d["kind"] == "RT":            # last line of a 2 s cycle -> status
-                        show(cur, base_pos, now - t0, cw, sf, stats)
+                        view.extra = show(cur, base_pos, now - t0, cw, sf, stats)
                         m = mode_of(cur.get("RV"))
                         if m != mode:
                             if mode is not None:
@@ -187,6 +191,7 @@ def main() -> None:
                         base_pos = (float(p.group(4)), float(p.group(5)))
                     if line.startswith(("E ", "W ")):
                         event(f"BASE {line}", R)
+            screen.draw(view.lines(now), now)
             ref = last_rx if last_rx is not None else t0
             if not outage and now - ref > NO_DATA_S:
                 outage = True
@@ -201,6 +206,7 @@ def main() -> None:
         if outage and last_rx is not None:
             stats["max_outage_s"] = max(stats["max_outage_s"], now - last_rx)
         event("STOP")
+        screen.close(view.lines(now))
         dur = now - t0
         tot = sum(mode_time.values()) or 1
         summary = {"port": s.port, "duration_s": round(dur, 1), "raw_bytes": raw.tell(),
@@ -209,13 +215,17 @@ def main() -> None:
                    "rtcm_frames_pct": round(100 * stats["rtcm_frames"] / stats["rtcm_expected"], 1) if stats["rtcm_expected"] else None,
                    "base_pos_deg": base_pos, **{k: (round(v, 1) if isinstance(v, float) else v) for k, v in stats.items() if not k.startswith("_")}}
         (out / "summary.json").write_text(json.dumps(summary, indent=1))
-        print(f"\n{B}done{N} {dur:.0f} s, modes " + ", ".join(f"{k} {v} %" for k, v in summary["mode_time_pct"].items())
-              + f", RTCM frames {summary['rtcm_frames_pct']} % of expected, robot data outages {stats['outages']}"
-              f" (max {stats['max_outage_s']:.0f} s)\nfiles: {out}", flush=True)
+        far = ", ".join(f"{k} up to {v:.0f} m" for k, v in stats["max_dist_m"].items()) or "unknown"
+        print(f"{B}Walk test finished{N}, {dur:.0f} s\n"
+              f"  RTK mode       {', '.join(f'{k} {v} %' for k, v in summary['mode_time_pct'].items()) or 'no robot data'}\n"
+              f"  Corrections    {summary['rtcm_frames_pct'] if summary['rtcm_frames_pct'] is not None else '-'} % of the messages arrived\n"
+              f"  Distance       {far}\n"
+              f"  Contact lost   {stats['outages']} times, longest {stats['max_outage_s']:.0f} s\n"
+              f"  Notes          {stats['marks']}\n  Files          {out}", flush=True)
 
 
-def show(cur: dict, base_pos, t_s: float, cw, sf, stats: dict) -> None:
-    """Print + log one status line from the latest RV/RP/RA/RL/RT lines."""
+def show(cur: dict, base_pos, t_s: float, cw, sf, stats: dict) -> list:
+    """Update statistics, log one status row; return the (label, text) rows of the walk test section."""
     rv, rp, ra, rl, rt = (cur.get(k, {}) for k in ("RV", "RP", "RA", "RL", "RT"))
     m = mode_of(rv)
     ages = [v for v in ra.get("age_s", {}).values()]
@@ -260,15 +270,6 @@ def show(cur: dict, base_pos, t_s: float, cw, sf, stats: dict) -> None:
             stats[k] = v if stats[k] is None else min(stats[k], v)
     if dist is not None:
         stats["max_dist_m"][m] = round(max(stats["max_dist_m"].get(m, 0), dist), 1)
-    # screen
-    c = MODE_COLOR.get(m, R)
-    rc = {"good": G, "ok": G, "weak": Y}.get(rating, R)
-    hacc = f"{rv['h_acc_m']:.3f} m" if "h_acc_m" in rv else "-"
-    print(f"{datetime.now():%H:%M:%S}  {c}{B}{m:7s}{N} hAcc {hacc:>9s}  sats {rv.get('sv', '-'):>2}  | "
-          f"RTCM age s {ages_txt}, frames {frames if frames is not None else '-'}/{exp}  | "
-          f"RSSI base->robot {rc_rssi} dongle {rr}/{rb} dBm {rc}{rating:4s}{N}  | "
-          f"dist {f'{dist:.0f} m' if dist is not None else '-':>6s}"
-          + (f"  {R}{', '.join(warn)}{N}" if warn else ""), flush=True)
     cw.writerow({"utc": utc(), "t_s": round(t_s, 1), "mode": m, "fix": rv.get("fix"), "carr": rv.get("carr"),
                  "sv": rv.get("sv"), "h_acc_m": rv.get("h_acc_m"), "v_acc_m": rv.get("v_acc_m"), "pdop": rv.get("pdop"),
                  "pvt_hz": rv.get("pvt_hz"), "lat_deg": rp.get("lat_deg"), "lon_deg": rp.get("lon_deg"),
@@ -278,6 +279,12 @@ def show(cur: dict, base_pos, t_s: float, cw, sf, stats: dict) -> None:
                  "max_gap_s": rl.get("max_gap_s"), "rssi_rtcm_dbm": rc_rssi, "rssi_robot_dbm": rr, "rssi_base_dbm": rb, "rssi_rating": rating, "uart_full": rl.get("uart_full"), "q_full": rl.get("q_full"), "to_base_lost": lost,
                  "gnd_lost_total": rl.get("gnd_rx_lost"), "robot_uptime_s": rt.get("uptime_s"), "warnings": "; ".join(warn)})
     sf.flush()
+    word, col = rssi_words(rc_rssi)
+    rows = [("From the base", f"{B}{dist:.0f} m{N}" if dist is not None else "not known yet (needs a position of base and robot)")]
+    if rc_rssi is not None:
+        rows.append(("Base signal", f"{col}{word}{N}, {rc_rssi} dBm at the robot"))
+    rows.append(("Warnings", f"{R}{', '.join(warn)}{N}" if warn else f"{G}none{N}"))
+    return rows
 
 
 if __name__ == "__main__":

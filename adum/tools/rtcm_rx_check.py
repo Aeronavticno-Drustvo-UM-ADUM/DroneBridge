@@ -95,12 +95,13 @@ def main():
     ser.close()
     dur = a.duration
     total = sum(cnt.values())
-    print(f"{dev}\n{dur:.0f} s: {total} RTCM frames, {nbytes / dur:.0f} B/s on the port")
-    print("type   count  rate/s  crc_fail")
+    print(f"Corrections received in {dur:.0f} s: {total} messages ({nbytes / dur:.0f} bytes/s on the port)\n")
+    print(f"  {'RTCM type':<10s} {'messages':>8s} {'per second':>11s} {'damaged':>8s}")
     for t in sorted(cnt):
-        print(f"{t:<6} {cnt[t]:>5}  {cnt[t] / dur:>6.2f}  {crc_fail[t]}")
-    print(f"incomplete fragment sets {incomplete}, out-of-order {ooo}, length-mismatch frames {bad_len}, MAVLink CRC fails {mav_bad}")
-    print(f"max gap between RTCM frames {gaps_max:.2f} s (at t={gap_at:.1f} s); other msgids {dict(other)}")
+        print(f"  {t:<10} {cnt[t]:>8} {cnt[t] / dur:>11.2f} {crc_fail[t]:>8}")
+    print(f"\n  Incomplete {incomplete}, out of order {ooo}, wrong length {bad_len}, damaged radio messages {mav_bad}")
+    print(f"  Longest gap {gaps_max:.2f} s (after {gap_at:.1f} s)")
+    print(f"  Other messages: {', '.join(f'{k} {n}x' for k, n in other.items()) or 'none'}")
     summary = {"port": dev, "duration_s": dur, "rtcm_frames": total, "bytes_per_s": nbytes / dur,
                "per_type": {str(t): {"count": cnt[t], "rate_per_s": cnt[t] / dur, "crc_fail": crc_fail[t]} for t in sorted(cnt)},
                "incomplete_sets": incomplete, "out_of_order": ooo, "length_mismatch": bad_len, "mavlink_crc_fail": mav_bad,
@@ -108,7 +109,7 @@ def main():
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     (out / "rtcm_frames.json").write_text(json.dumps(rtcm_log))
     (out / "rtcm.bin").write_bytes(raw)
-    print(f"summary: {out}/summary.json")
+    print(f"\nFiles: {out}")
 
 
 if __name__ == "__main__":

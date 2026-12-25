@@ -37,5 +37,16 @@ for f in ${DEFAULTS//;/ }; do
   if [ "$ROOT/$f" -nt "$ROOT/$BUILD/sdkconfig" ]; then rm -f "$ROOT/$BUILD/sdkconfig"; fi
 done
 ARGS=("$@"); [ ${#ARGS[@]} -eq 0 ] && ARGS=(build)
-docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$ROOT:/project" -w /project "$IMAGE" \
-  idf.py -B "$BUILD" -D SDKCONFIG="$BUILD/sdkconfig" -D SDKCONFIG_DEFAULTS="$DEFAULTS" -D IDF_TARGET="$TARGET" "${ARGS[@]}"
+LOG=$ROOT/$BUILD.log
+mkdir -p "$ROOT/adum/build"
+echo "Building firmware $VARIANT (${ARGS[*]}), full output: $LOG"
+if docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$ROOT:/project" -w /project "$IMAGE" \
+  idf.py -B "$BUILD" -D SDKCONFIG="$BUILD/sdkconfig" -D SDKCONFIG_DEFAULTS="$DEFAULTS" -D IDF_TARGET="$TARGET" "${ARGS[@]}" > "$LOG" 2>&1; then
+  echo "OK: $ROOT/$BUILD"
+else
+  echo "FAILED, errors:" >&2
+  grep -nE 'error:|Error|FAILED|undefined reference' "$LOG" | head -20 >&2 || true
+  echo "last lines of the log:" >&2
+  tail -15 "$LOG" >&2
+  exit 1
+fi

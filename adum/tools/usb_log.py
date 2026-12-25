@@ -86,14 +86,50 @@ def resolve_port(arg: str) -> str:
     return hits[0]
 
 
+def plain_words(text: str) -> str:
+    """Routine base messages in words; "" = nothing worth showing (all counters fine). Other messages unchanged."""
+    if m := re.match(r"stats (\d+) ms: RTCM (.*)", text):
+        types = ", ".join(x.replace("=", " (") + "x)" for x in m.group(2).split() if "=" in x)
+        return f"corrections in the last {int(m.group(1)) / 1000:.0f} s: {types or 'NONE'}"
+    if text.startswith(("stats UBX", "stats NMEA")):
+        return ""
+    if m := re.match(r"stats \d+ B/s, checksum errors ubx=(\d+) rtcm=(\d+) nmea=(\d+) \(cumulative\), len errors (\d+), table overflow (\d+)", text):
+        bad = sum(map(int, m.groups()))
+        return f"damaged messages from the receiver since start: {bad}" if bad else ""
+    if m := re.match(r"espnow fwd: .* dropped (\d+) \(>720 B\)", text):
+        return f"{m.group(1)} corrections too large, not sent" if int(m.group(1)) else ""
+    if m := re.match(r"NAV-PVT fixType=\d+ numSV=(\d+) hAcc=\d+ mm lat=(\S+) lon=(\S+) deg", text):
+        return f"{m.group(1)} satellites, position {m.group(2)}, {m.group(3)} deg"
+    if m := re.match(r"NAV-SVIN dur=(\d+) s obs=(\d+) meanAcc=([\d.]+) m", text):
+        return f"survey running for {m.group(1)} s, {m.group(2)} measurements, accuracy so far {float(m.group(3)):.1f} m"
+    return text
+
+
+def readable(line: str) -> str:
+    """"W (187123) rtk_base: text" -> "  3 min 07 s  WARNING  text" (time since the node started); "" = skip."""
+    m = re.match(r"([IWEDV]) \((\d+)\) ([\w.\-]+): (.*)", line)
+    if not m:
+        return line
+    text = plain_words(m.group(4))
+    if not text:
+        return ""
+    s = int(m.group(2)) // 1000
+    level = {"W": "\033[33mWARNING\033[0m  ", "E": "\033[31mERROR\033[0m    "}.get(m.group(1), "")
+    tag = "" if m.group(3) == "rtk_base" else f"[{m.group(3)}] "
+    return f"{s // 60:4d} min {s % 60:02d} s   {level}{tag}{text}"
+
+
 def main() -> None:
     """Read the port, print/save the log lines."""
     from robot_telem import extract                          # here: robot_telem imports this module
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("target")
     ap.add_argument("--duration", type=float, default=0, help="seconds (0 = until Ctrl-C)")
+    ap.add_argument("--full", action="store_true", help="show the original log lines (always when redirected and in --out)")
     ap.add_argument("--out", type=Path)
     a = ap.parse_args()
+    if sys.stdout.isatty():
+        print("Log (time since the node started), Ctrl-C to stop. The base reports every 10 s.", flush=True)
     # C3 USB-Serial/JTAG: the kernel raises DTR+RTS on open (no reset). Drop RTS first, then DTR: the other
     # order passes DTR=0/RTS=1 = chip reset (tested 2026-12-21).
     s = serial.Serial(resolve_port(a.target), 460800, timeout=0.2)
@@ -114,7 +150,8 @@ def main() -> None:
                 m = LINE.search(ANSI.sub("", raw.decode("latin-1")).replace("\r", ""))
                 if m:
                     line = "".join(c for c in m.group(0) if c.isprintable())
-                    print(line, flush=True)
+                    if shown := readable(line) if sys.stdout.isatty() and not a.full else line:
+                        print(shown, flush=True)
                     if out:
                         out.write(line + "\n")
                         out.flush()

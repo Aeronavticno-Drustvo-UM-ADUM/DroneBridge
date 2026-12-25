@@ -139,15 +139,23 @@ def main():
                 "bytes": len(rx), "setup_ok": setup_rx.count(b"$OK"), "setup_fail": setup_rx.count(b"$Fail"),
                 "setup_cmds": SETUP})
     (out / "summary.json").write_text(json.dumps(res, indent=1))
-    print(f"{a.label}  {res['start_utc']}  {len(rx)} B  setup OK {res['setup_ok']}/{len(SETUP)} Fail {res['setup_fail']}")
-    print(f"{'signal':9s} {'SV':>4s} {'n':>5s}  CN0 min/p10/med/p90/max  >=35%  <25%")
+    print(f"Antenna '{a.label}', {a.duration:.0f} s, receiver set-up: {res['setup_ok']} of {len(SETUP)} commands OK, {res['setup_fail']} refused")
+    print("\nSignal strength CN0 [dB-Hz] (above 35 = good, below 25 = weak)")
+    print(f"  {'signal':9s} {'satellites':>10s} {'typical':>8s} {'lowest':>7s} {'highest':>8s} {'good':>7s} {'weak':>7s}")
     for k, v in res["signals"].items():
-        print(f"{k:9s} {v['sv_median'] or '-':>4} {v['samples']:>5}  {v['cn0_min']:>3}/{v['cn0_p10']:>2}/{v['cn0_median']:>4}"
-              f"/{v['cn0_p90']:>2}/{v['cn0_max']:>2}      {v['pct_ge35']:>5} {v['pct_lt25']:>5}")
-    for k in ("cn0_all_median", "antstat", "gga_quality", "sv_used_min_median_max", "hdop_median",
-              "gst_std_lat_lon_alt_m_median"):
-        print(f"{k}: {res[k]}")
-    print(f"-> {out}")
+        print(f"  {k:9s} {v['sv_median'] or '-':>10} {v['cn0_median']:>8} {v['cn0_min']:>7} {v['cn0_max']:>8} "
+              f"{v['pct_ge35']:>5.0f} % {v['pct_lt25']:>5.0f} %")
+    if not res["signals"]:
+        print("  no satellite signals received")
+    used, gst = res["sv_used_min_median_max"], res["gst_std_lat_lon_alt_m_median"]
+    qual = {"0": "no position", "1": "standalone", "2": "differential", "4": "RTK fixed", "5": "RTK float"}
+    print(f"\n  All signals      typical {res['cn0_all_median'] or '-'} dB-Hz")
+    print(f"  Antenna status   {', '.join(f'{k} ({n} times)' for k, n in res['antstat'].items()) or 'not reported'}")
+    print(f"  Position type    {', '.join(f'{qual.get(k, k)} ({n} times)' for k, n in res['gga_quality'].items()) or '-'}")
+    print(f"  Satellites used  {f'{used[1]:.0f} typical, {used[0]} to {used[2]}' if used else '-'}")
+    print(f"  HDOP             {res['hdop_median'] or '-'}")
+    print(f"  Accuracy (1 sd)  {f'latitude {gst[0]} m, longitude {gst[1]} m, height {gst[2]} m' if gst else '-'}")
+    print(f"\nFiles: {out}")
 
 
 if __name__ == "__main__":

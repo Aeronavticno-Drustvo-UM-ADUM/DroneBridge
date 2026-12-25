@@ -37,6 +37,7 @@ import serial.rfc2217
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from usb_log import ANSI, LINE, RadioLog, node_id, resolve_port  # noqa: E402
+from telem_view import LiveView  # noqa: E402
 
 MSG_SERIAL_CONTROL, MSG_STATUSTEXT, MSG_COMMAND_INT, MSG_COMMAND_ACK = 126, 253, 75, 77
 CRC_EXTRA = {0: 50, 75: 158, 77: 143, 109: 185, 126: 220, 233: 35, 253: 83}   # HEARTBEAT, COMMAND_INT, COMMAND_ACK, RADIO_STATUS, SERIAL_CONTROL, GPS_RTCM_DATA, STATUSTEXT
@@ -122,8 +123,8 @@ def log(msg: str) -> None:
 class Link:
     """Owns the base USB port: one reader thread, serialized writes, reply dispatch per tunnel compid."""
 
-    def __init__(self, ser, packer: Packer, quiet: bool):
-        self.ser, self.packer, self.quiet = ser, packer, quiet
+    def __init__(self, ser, packer: Packer, quiet: bool, lines: bool = True):
+        self.ser, self.packer, self.quiet, self.lines = ser, packer, quiet, lines
         self.wlock = threading.Lock()
         self.sinks: dict[int, "Tunnel"] = {}
         self.stop = threading.Event()
@@ -136,6 +137,7 @@ class Link:
     def run(self) -> None:
         """Reader loop: dispatch SERIAL_CONTROL replies, print STATUSTEXT and ESP log lines."""
         buf, text, rlog = bytearray(), b"", RadioLog()
+        view, said = LiveView(""), {}
         while not self.stop.is_set():
             data = self.ser.read(4096)
             if not data:
@@ -153,11 +155,18 @@ class Link:
                     text += rlog.feed(compid, pl)              # base log line chunk
                 elif msgid == MSG_STATUSTEXT and not self.quiet:
                     txt = pl.ljust(54, b"\0")[1:51].split(b"\0")[0].decode("latin-1")
-                    log(f"[{sysid}:{compid}] {txt}")
+                    if self.lines:
+                        log(f"[{sysid}:{compid}] {txt}")
+                        continue
+                    view.feed(sysid, txt, time.monotonic())
+                    for node, sentence in view.headlines().items():
+                        if said.get(node) != sentence:
+                            said[node] = sentence
+                            log(sentence)
             *lines, text = text.split(b"\n")
             for ln in lines:
                 m = LINE.search(ANSI.sub("", ln.decode("latin-1")).replace("\r", ""))
-                if m and (not self.quiet or "gnss_tunnel" in m.group(0)):
+                if m and (("gnss_tunnel" in m.group(0) if self.quiet else True) if self.lines else m.group(0)[0] in "EW"):
                     log("".join(c for c in m.group(0) if c.isprintable()))
 
 
@@ -259,7 +268,6 @@ class Tunnel:
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind((self.host, self.port))
         srv.listen(1)
-        log(f"{self.name}: {'socket' if self.raw else 'rfc2217'}://{self.host}:{self.port} -> compid {self.compid}")
         while not self.link.stop.is_set():
             conn, addr = srv.accept()
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -418,6 +426,8 @@ def main() -> None:
     ap.add_argument("--base", default="base", help="base node name behind --base-port (id from nodes.toml)")
     ap.add_argument("--rover", default="robot", help="rover node name behind --rover-port (id from nodes.toml)")
     ap.add_argument("--target-sys", type=int, help="override the node ids (0 = any node; for firmware without adum_id)")
+    ap.add_argument("--lines", action="store_true", help="print the coded telemetry and full base log (always on when the output is\n"
+                    "redirected: rtcm_outage.py --fix-log reads it)")
     ap.add_argument("--quiet", action="store_true", help="print tunnel events only (no robot STATUSTEXT / ESP log)")
     ap.add_argument("--self-test", action="store_true", help="offline self-test (no hardware), then exit")
     a = ap.parse_args()
@@ -430,14 +440,14 @@ def main() -> None:
         ser.dtr = False
     except (OSError, serial.SerialException):
         pass
-    link = Link(ser, Packer(), a.quiet)
-    log(f"gnss_tunnel: {ser.port}")
+    link = Link(ser, Packer(), a.quiet, a.lines or not sys.stdout.isatty())
+    log("GNSS tunnel running, Ctrl-C to stop")
     for name, port, node in (("base", a.base_port, a.base), ("rover", a.rover_port, a.rover)):
         if port:
             tsys = node_id(node) if a.target_sys is None else a.target_sys
-            log(f"{name}: node {node}, id {tsys or 'any'}")
             t = Tunnel(name, NODES[name], link, port, a.host, a.raw, a.fixed_baud, a.keepalive, a.pace_ms / 1000, tsys)
             threading.Thread(target=t.serve, daemon=True).start()
+            log(f"{name} receiver (node {node}, id {tsys or 'any'}): connect to {'socket' if a.raw else 'rfc2217'}://{a.host}:{port}")
     try:
         link.run()
     except KeyboardInterrupt:
@@ -447,7 +457,7 @@ def main() -> None:
             if t.connected.is_set():
                 t.request(0)
         link.stop.set()
-        log("gnss_tunnel: stopped")
+        log("GNSS tunnel stopped")
 
 
 if __name__ == "__main__":

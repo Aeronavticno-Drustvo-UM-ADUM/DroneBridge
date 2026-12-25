@@ -322,7 +322,7 @@ def main():
     threads = [threading.Thread(target=f, daemon=True) for f in (hb_loop, rtcm_loop, pvt_loop)]
     for th in threads:
         th.start()
-    print(f"running {a.duration:.0f} s on {devs}")
+    print(f"Link test, {a.duration:.0f} s, nodes: {', '.join(devs)}")
     time.sleep(a.duration)
     stop.set()
     time.sleep(a.settle)
@@ -397,13 +397,14 @@ def main():
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=1))
 
     fmt = lambda v: "-" if v is None else f"{v:.1f}"
-    print(f"\n{'stream':10} {'path':16} {'sent':>5} {'rcvd':>5} {'loss%':>6} {'p50ms':>6} {'p99ms':>6} {'maxms':>6} crc_bad")
+    print(f"\n{'data':10} {'path':16} {'sent':>6} {'arrived':>8} {'lost %':>7} {'damaged':>8}   delay [ms]: {'typical':>7} {'99 %':>6} {'longest':>8}")
     for r in rows:
-        print(f"{r['stream']:10} {r['sender'] + '->' + r['receiver']:16} {r['sent']:5d} {r['received']:5d} "
-              f"{r['loss_pct']:6.2f} {fmt(r['lat_p50_ms']):>6} {fmt(r['lat_p99_ms']):>6} {fmt(r['lat_max_ms']):>6} {r['crc_bad']}")
+        print(f"{r['stream']:10} {r['sender'] + ' -> ' + r['receiver']:16} {r['sent']:6d} {r['received']:8d} {r['loss_pct']:7.2f} {r['crc_bad']:8d}"
+              f"               {fmt(r['lat_p50_ms']):>7} {fmt(r['lat_p99_ms']):>6} {fmt(r['lat_max_ms']):>8}")
     for n, v in radio_sum.items():
-        print(f"RADIO_STATUS at {n}: {v}")
-    print(f"{'PASS' if ok_all else 'FAIL'}  -> {run_dir}")
+        rssi = [x - 256 if x > 127 else x for x in (v["rssi"], v["remrssi"])]     # int8 dBm sent as uint8
+        print(f"Signal reported at {n}: {rssi[0]:.0f} dBm local, {rssi[1]:.0f} dBm remote")
+    print(f"\nResult: {'PASS' if ok_all else 'FAIL'} (limit {a.max_loss} % lost)\nFiles: {run_dir}")
     sys.exit(0 if ok_all else 1)
 
 

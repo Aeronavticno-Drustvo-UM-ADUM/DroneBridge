@@ -101,15 +101,15 @@ def show(ser, keys):
     ver = [m for m in read_for(ser, 3, lambda m: m.identity == "MON-VER") if m.identity == "MON-VER"]
     if ver:
         exts = [getattr(ver[-1], f"extension_{i:02d}", b"") for i in range(1, 20)]
-        print("MON-VER:", "; ".join(e.rstrip(b"\x00").decode() for e in exts if e))
+        print("Receiver:", ", ".join(e.rstrip(b"\x00").decode() for e in exts if e))
     else:
-        print("MON-VER: no reply")
+        print("Receiver: no reply (gnss_tunnel.py running, robot in range?)")
     cnt = {}
     for m in read_for(ser, 3):
         cnt[m.identity] = cnt.get(m.identity, 0) + 1
-    print("output 3 s:", cnt)
+    print("Messages in 3 s:", ", ".join(f"{k} {n}x" for k, n in sorted(cnt.items())) or "none", "\n")
     ram, fl = valget(ser, POLL_LAYER_RAM, keys), valget(ser, POLL_LAYER_FLASH, keys)
-    print(f"{'key':36s} {'RAM':>11s} {'Flash':>11s} {'profile':>8s}")
+    print(f"{'setting':36s} {'active now':>11s} {'stored':>11s} {'wanted':>8s}")
     for k in keys:
         want = PROFILE.get(k, "")
         mark = "" if want == "" or (ram.get(k) == want and fl.get(k) == want) else "  <-- differs"
@@ -127,12 +127,12 @@ def main():
     time.sleep(1.0)
     if a.apply:
         r = valset(ser, PROFILE)
-        print("CFG-VALSET (RAM+BBR+Flash):", r)
+        print("Writing the settings:", {"ACK": "accepted", "NAK": "REFUSED by the receiver"}.get(r, "no reply"))
         time.sleep(3.0)  # GNSS restart after a signal change
     ram, fl = show(ser, list(PROFILE) + INFO_KEYS)
     ser.close()
     ok = all(ram.get(k) == v and fl.get(k) == v for k, v in PROFILE.items())
-    print("profile in RAM+Flash:", "YES" if ok else "NO")
+    print("\nResult:", "OK, all settings are active and stored" if ok else "NOT complete, see the marked settings (write them with --apply)")
     sys.exit(0 if ok else 1)
 
 

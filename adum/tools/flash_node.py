@@ -68,11 +68,18 @@ def find_port(usb_serial: str) -> str:
     return hits[0]
 
 
-def run(cmd: list, dry: bool, cwd: Path | None = None) -> None:
-    """Print and run a command (unless dry run); exit on failure."""
-    print("+", " ".join(map(str, cmd)))
-    if not dry:
-        subprocess.run(cmd, check=True, cwd=cwd)
+def run(step: str, cmd: list, dry: bool, verbose: bool, cwd: Path | None = None) -> None:
+    """Announce and run one step; the command and its output are shown for --verbose, --dry-run or on failure; exit on failure."""
+    if dry or verbose:
+        print("+", " ".join(map(str, cmd)), flush=True)
+    if dry:
+        return
+    print(f"{step} ...", end="\n" if verbose else " ", flush=True)
+    r = subprocess.run(cmd, cwd=cwd, stdout=None if verbose else subprocess.PIPE, stderr=None if verbose else subprocess.STDOUT, text=True)
+    if r.returncode:
+        print("FAILED\n" + (r.stdout or ""))
+        sys.exit(f"{step} failed (exit code {r.returncode}): {' '.join(map(str, cmd))}")
+    print("done", flush=True)
 
 
 def main() -> None:
@@ -83,6 +90,7 @@ def main() -> None:
     ap.add_argument("--fw-only", action="store_true", help="firmware only, NVS untouched (keeps the stored RTK base position)")
     ap.add_argument("--reset", action="store_true", help="only reset the board")
     ap.add_argument("--variant", help="override the firmware variant of nodes.toml (e.g. c3_base_test)")
+    ap.add_argument("--verbose", action="store_true", help="show the commands and their full output")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--baud", type=int, default=460800, help="esptool baud (ignored on USB-Serial/JTAG)")
     a = ap.parse_args()
@@ -101,7 +109,7 @@ def main() -> None:
     esptool = ["esptool", "--chip", "esp32c3", "--port", port, "-b", str(a.baud)]
 
     if a.reset:
-        run(esptool + ["--before", "default-reset", "--after", "watchdog-reset", "chip-id"], a.dry_run)
+        run(f"Restarting {a.node}", esptool + ["--before", "default-reset", "--after", "watchdog-reset", "chip-id"], a.dry_run, a.verbose)
         return
 
     node_id = node.pop("id", 0)                          # MAVLink system id (components/adum_node), 0 = from autopilot
@@ -112,10 +120,10 @@ def main() -> None:
     build_csv(settings, csv_path, node_id)
     if a.dry_run:
         print(csv_path.read_text().replace(settings["espnow_secret"], "<secret>"))
-    run(["docker", "run", "--rm", "-u", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",
+    run(f"Preparing the settings of {a.node}", ["docker", "run", "--rm", "-u", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",
          "-v", f"{ROOT}:/project", "-w", "/project", IMAGE, "bash", "-c",
          "python $IDF_PATH/components/nvs_flash/nvs_partition_generator/nvs_partition_gen.py generate "
-         f"{csv_path.relative_to(ROOT)} {bin_path.relative_to(ROOT)} {NVS_SIZE:#x}"], a.dry_run)
+         f"{csv_path.relative_to(ROOT)} {bin_path.relative_to(ROOT)} {NVS_SIZE:#x}"], a.dry_run, a.verbose)
 
     images = ["0x9000", str(bin_path)]
     cwd = None
@@ -126,7 +134,9 @@ def main() -> None:
         flash_args = (build / "flash_args").read_text().split()
         images = flash_args + images
         cwd = build
-    run(esptool + ["--before", "default-reset", "--after", "watchdog-reset", "write-flash"] + images, a.dry_run, cwd)
+    what = "firmware (settings kept)" if a.fw_only else "settings" if a.nvs_only else "firmware and settings"
+    run(f"Writing {what} to {a.node}, do not unplug", esptool + ["--before", "default-reset", "--after", "watchdog-reset", "write-flash"] + images,
+        a.dry_run, a.verbose, cwd)
 
 
 if __name__ == "__main__":

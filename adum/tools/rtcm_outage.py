@@ -47,6 +47,14 @@ def getkeys(s, timeout: float = 4.0) -> dict | None:
     return None
 
 
+def words(v: dict | None) -> str:
+    """RTCM output keys in words."""
+    if not v:
+        return "no answer from the base receiver"
+    on = [k.split("TYPE")[1].split("_")[0] for k, x in v.items() if x]
+    return "all off" if not on else "all on" if len(on) == len(v) else f"only {', '.join(on)} on"
+
+
 def last_carr(log: Path | None) -> str | None:
     """carrier solution (FIX/FLT/NONE) of the newest robot RV line in the gnss_tunnel log."""
     if log is None or not log.exists():
@@ -67,7 +75,7 @@ def restore(s) -> None:
         if v and all(x == 1 for x in v.values()):
             ok = True
             break
-    print(f"{ts()} RTCM ON, verified={ok}: {v}", flush=True)
+    print(f"{ts()} corrections switched ON, receiver reports: {words(v)}{'' if ok else '  <-- CHECK'}", flush=True)
 
 
 def wait(sec: float, label: str) -> None:
@@ -89,25 +97,25 @@ def main() -> None:
     a = ap.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt))
     s = serial.serial_for_url(a.url, baudrate=115200, timeout=0.2)
-    print(f"{ts()} before: {getkeys(s)}", flush=True)
+    print(f"{ts()} corrections before the test: {words(getkeys(s))}", flush=True)
     off = False
     try:
         if a.lead:
-            wait(a.lead, "lead-in")
+            wait(a.lead, "waiting before the first outage:")
         for c in range(1, a.cycles + 1):
             setkeys(s, 0)
             off = True
-            print(f"{ts()} cycle {c}/{a.cycles}: RTCM OFF", flush=True)
+            print(f"{ts()} cycle {c} of {a.cycles}: corrections switched OFF", flush=True)
             time.sleep(1.5)
-            print(f"{ts()} check off: {getkeys(s)}", flush=True)
-            wait(a.outage - 1.5, f"cycle {c} outage")
+            print(f"{ts()} receiver reports: {words(getkeys(s))}", flush=True)
+            wait(a.outage - 1.5, f"cycle {c}, corrections off:")
             restore(s)
             off = False
             t_on = time.time()
-            wait(a.after, f"cycle {c} on")
+            wait(a.after, f"cycle {c}, corrections on:")
             while a.fix_log and last_carr(a.fix_log) != "FIX" and time.time() - t_on < a.fix_timeout:
                 time.sleep(2)
-            print(f"{ts()} cycle {c} on-phase {time.time() - t_on:.0f} s, rover {last_carr(a.fix_log)}", flush=True)
+            print(f"{ts()} cycle {c}: corrections on for {time.time() - t_on:.0f} s, robot RTK: {last_carr(a.fix_log) or 'unknown'}", flush=True)
     except KeyboardInterrupt:
         print(f"{ts()} interrupted", flush=True)
     finally:

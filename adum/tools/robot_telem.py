@@ -3,16 +3,18 @@
 # requires-python = ">=3.11"
 # dependencies = ["pyserial>=3.5"]
 # ///
-"""Read robot telemetry (MAVLink STATUSTEXT RV/RP/RA/RL from components/adum_rtk_rover) on the PC dongle (or base) USB port.
+"""Live status of all nodes (robots, bases, radio links) in plain words; --lines prints the coded lines instead.
+
+Reads robot telemetry (MAVLink STATUSTEXT RV/RP/RA/RL from components/adum_rtk_rover) on the PC dongle (or base) USB port.
 
 Usage: uv run adum/tools/robot_telem.py [node|port, default gnd = PC dongle] [--duration s] [--out dir]
 The node writes everything it receives over the radio to its USB-Serial/JTAG port; the base log comes as STATUSTEXT chunks
 (usb_log.RadioLog) through the dongle, or as plain ESP log text on the base's own port.
 This tool extracts MAVLink 2 STATUSTEXT (msgid 253, CRC_EXTRA 83) lines with prefix RV/RP/RA/RL/RT (robot) and the
 ESP log lines with tag rtk_base (base status); everything else is ignored. GPS_RTCM_DATA (233) is skipped.
-Port opened with DTR/RTS low (no C3 reset), see usb_log.py. Output: stdout (one line per update),
+Port opened with DTR/RTS low (no C3 reset), see usb_log.py. Output: live screen (redirected: a text block every 10 s),
 <out>/raw.bin, telemetry.jsonl, base.log, summary.json. Default out: adum/results/rtk_rover/telem_<UTC>/.
-Robot lines: RV fix/carrier/diffSoln/sv/hAcc/vAcc/pDOP/PVT age/PVT Hz; RP lat/lon/hMSL; RA age [s] per RTCM type; RL link counters + RSSI (ra air, rg gnd [dBm], l gnd rx lost);
+Coded lines (--lines and telemetry.jsonl): RV fix/carrier/diffSoln/sv/hAcc/vAcc/pDOP/PVT age/PVT Hz; RP lat/lon/hMSL; RA age [s] per RTCM type; RL link counters + RSSI (ra air, rg gnd [dBm], l gnd rx lost);
 RT UART TX probe (tx sent, rep replies, last reply text) + uptime.
 """
 import argparse
@@ -27,6 +29,7 @@ import serial
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from usb_log import ANSI, LINE, RadioLog, resolve_port  # noqa: E402
+from telem_view import LiveView, Screen, parse_line  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 STATUSTEXT, CRC_EXTRA = 253, 83
@@ -83,48 +86,12 @@ def extract(buf: bytearray):
     return frames, bytes(rest)
 
 
-def parse_line(t: str) -> dict:
-    """Parse one robot line into fields (best effort; raw text is always kept)."""
-    p = t.split()
-    d: dict = {"kind": p[0] if p else ""}
-    try:
-        if p[0] == "RV":
-            if p[1] == "none":
-                d["rx_bytes"] = int(p[2][3:])
-            else:
-                o = 3
-                if re.match(r"d\d$", p[3]):
-                    d["diff_soln"] = int(p[3][1:])
-                    o = 4
-                d.update(fix=p[1], carr=p[2], sv=int(p[o][2:]), h_acc_m=float(p[o + 1][1:]), v_acc_m=float(p[o + 2][1:]),
-                         pdop=float(p[o + 3][1:]), pvt_age_s=float(p[o + 4][1:]), pvt_hz=int(p[o + 5][:-2]))
-        elif p[0] == "RP":
-            d.update(lat_deg=float(p[1]), lon_deg=float(p[2]), hmsl_m=float(p[3]))
-        elif p[0] == "RA":
-            d["age_s"] = {k: (None if v == ">99" else float(v)) for k, v in (x.split(":") for x in p[1:])}
-        elif p[0] == "RT":
-            for x in p[1:]:
-                if x.startswith("last:"):
-                    d["probe_last"] = x[5:]
-                else:
-                    m = re.match(r"([a-z]+)(\d+)$", x)
-                    d[{"tx": "probe_tx", "rep": "probe_rep", "up": "uptime_s"}[m.group(1)]] = int(m.group(2))
-        elif p[0] == "RL":
-            for x in p[1:]:
-                m = re.match(r"([a-z]+)(-?[\d.]+)$", x)
-                d[{"f": "frames", "c": "crc_fail", "i": "incomplete", "s": "stale", "u": "uart_full", "q": "q_full",
-                   "g": "max_gap_s", "up": "uptime_s", "ra": "rssi_air_dbm", "rg": "rssi_gnd_dbm",
-                   "l": "gnd_rx_lost"}[m.group(1)]] = float(m.group(2)) if "." in m.group(2) else int(m.group(2))
-    except (IndexError, ValueError, KeyError, AttributeError):
-        d["parse_error"] = True
-    return d
-
-
 def main() -> None:
     """Read the port, print/save robot telemetry and base status."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("target", nargs="?", default="gnd")
     ap.add_argument("--duration", type=float, default=0, help="seconds (0 = until Ctrl-C)")
+    ap.add_argument("--lines", action="store_true", help="print every coded telemetry line and the base log (for debugging)")
     ap.add_argument("--out", type=Path)
     a = ap.parse_args()
     out = a.out or ROOT / "adum" / "results" / "rtk_rover" / f"telem_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
@@ -144,7 +111,13 @@ def main() -> None:
     last: dict = {}
     sysids: set = set()
     last_rx, max_gap, last_warn = None, 0.0, 0.0
-    print(f"robot_telem: {s.port} -> {out}", flush=True)
+    view, screen = LiveView("ADUM live status"), None if a.lines else Screen()
+
+    def coded(msg: str) -> None:
+        """Print a coded line (--lines only)."""
+        if a.lines:
+            print(msg, flush=True)
+
     try:
         while end is None or time.monotonic() < end:
             data = s.read(4096)
@@ -155,9 +128,10 @@ def main() -> None:
                 frames, rest = extract(buf)
                 text = (text + rest)[-8192:]
                 for sysid, compid, sev, t in frames:
+                    view.feed(sysid, t, now)
                     if t.startswith(NODE_PREFIXES):
                         jl.write(json.dumps({"t_s": round(now - t0, 3), "sysid": sysid, "text": t}) + "\n")
-                        print(f"{now - t0:7.1f}s [{sysid}] {t}", flush=True)
+                        coded(f"{now - t0:7.1f}s [{sysid}] {t}")
                         continue
                     if not t.startswith(PREFIXES):
                         other_statustext += 1
@@ -173,7 +147,7 @@ def main() -> None:
                            "sysid": sysid, "text": t, **d}
                     jl.write(json.dumps(rec) + "\n")
                     jl.flush()
-                    print(f"{now - t0:7.1f}s [{sysid}] {t}", flush=True)
+                    coded(f"{now - t0:7.1f}s [{sysid}] {t}")
                 *lines, text = text.split(b"\n")
                 for ln in lines:
                     m = LINE.search(ANSI.sub("", ln.decode("latin-1")).replace("\r", ""))
@@ -182,14 +156,20 @@ def main() -> None:
                         base_lines += 1
                         bl.write(f"{now - t0:.1f} {line}\n")
                         bl.flush()
-                        print(f"{now - t0:7.1f}s BASE {line}", flush=True)
+                        coded(f"{now - t0:7.1f}s BASE {line}")
+                        if line[0] in "EW":
+                            view.event("base: " + line.split("rtk_base: ", 1)[1])
+            if screen:
+                screen.draw(view.lines(now), now)
             ref = last_rx if last_rx is not None else t0
             if now - ref > WARN_S and now - last_warn > WARN_S:
                 last_warn = now
-                print(f"{now - t0:7.1f}s WARN telemetry age {now - ref:.0f} s (no robot STATUSTEXT)", flush=True)
+                coded(f"{now - t0:7.1f}s WARN telemetry age {now - ref:.0f} s (no robot STATUSTEXT)")
     except KeyboardInterrupt:
         pass
     finally:
+        if screen:
+            screen.close(view.lines(time.monotonic()))
         dur = time.monotonic() - t0
         if last_rx is not None:
             max_gap = max(max_gap, time.monotonic() - last_rx)   # includes outage at the end
@@ -201,8 +181,7 @@ def main() -> None:
                    "rssi_air_dbm": last.get("RL", {}).get("rssi_air_dbm"), "rssi_gnd_dbm": last.get("RL", {}).get("rssi_gnd_dbm"),
                    "last": last}
         (out / "summary.json").write_text(json.dumps(summary, indent=1))
-        print(f"done {dur:.0f} s: robot lines {sum(counts.values())} (max gap {summary['max_telemetry_gap_s']} s), "
-              f"base lines {base_lines}, summary {out / 'summary.json'}", flush=True)
+        print(f"Recorded {dur:.0f} s. Longest time without robot data: {summary['max_telemetry_gap_s'] or '-'} s. Files: {out}", flush=True)
 
 
 if __name__ == "__main__":
