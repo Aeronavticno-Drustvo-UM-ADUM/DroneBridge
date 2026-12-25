@@ -36,6 +36,9 @@
 #include "globals.h"
 #include "main.h"
 #include "espnow.h"
+#ifdef CONFIG_ADUM_NODE
+#include "adum_node.h"
+#endif
 
 #define TAG "DB_ESPNOW"
 
@@ -370,6 +373,11 @@ void db_espnow_process_rcv_data(uint8_t *data, uint16_t data_len, uint8_t *src_a
             db_esp_signal_quality.air_noise_floor = noise_floor;
         }
 
+#ifdef CONFIG_ADUM_NODE
+        const bool is_data = db_esp_now_packet->db_esp_now_packet_header.packet_type == DB_ESP_NOW_PACKET_TYPE_DATA;
+        adum_node_on_rx(src_addr, rssi, db_esp_now_packet->db_esp_now_packet_header.seq_num,
+                        is_data ? &db_decrypted_data[1] : NULL, is_data ? db_decrypted_data[0] : 0);
+#endif
         /* Process packet depending on packet type */
         if (db_esp_now_packet->db_esp_now_packet_header.packet_type == DB_ESP_NOW_PACKET_TYPE_DATA) {
             // Pass data to UART queue

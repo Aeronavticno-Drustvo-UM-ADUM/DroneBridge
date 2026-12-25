@@ -12,7 +12,7 @@ RTK base (node "base"): the surveyed position is stored in the ESP NVS (namespac
   python3 adum/tools/flash_node.py base --resurvey    # = --nvs-only: rewrites the NVS image, erases the stored position -> new survey at next boot
 A moved base is NOT detected automatically: run --resurvey after moving it.
 
-Variants (nodes.toml `variant`): c3_usb, c3_uart, c3_base, c3_rover (firmware from adum/build/<variant>).
+Variants (nodes.toml `variant`): c3_usb, c3_uart, c3_base, c3_base_air, c3_rover (firmware from adum/build/<variant>).
 The board is found by its USB serial number (/dev/serial/by-id). Boards running the c3_usb variant keep
 USB-Serial/JTAG active, so esptool can reset them into the bootloader without the BOOT button.
 """
@@ -44,7 +44,7 @@ def load_secret() -> str:
     return path.read_text().strip()
 
 
-def build_csv(settings: dict, out: Path) -> None:
+def build_csv(settings: dict, out: Path, node_id: int) -> None:
     """Write an NVS CSV: db_params.csv defaults with the node settings applied."""
     rows = list(csv.reader((ROOT / "db_params.csv").open()))
     index = {r[0]: i for i, r in enumerate(rows)}
@@ -55,6 +55,7 @@ def build_csv(settings: dict, out: Path) -> None:
             rows.append([key, "data", "string", value])
         else:
             sys.exit(f"setting '{key}' not in db_params.csv and not a string: add its NVS type first")
+    rows.append(["adum_id", "data", "u8", str(node_id)])
     with out.open("w", newline="") as f:
         csv.writer(f).writerows(rows)
 
@@ -103,11 +104,12 @@ def main() -> None:
         run(esptool + ["--before", "default-reset", "--after", "watchdog-reset", "chip-id"], a.dry_run)
         return
 
+    node_id = node.pop("id", 0)                          # MAVLink system id (components/adum_node), 0 = from autopilot
     settings = {**cfg["common"], **node, "espnow_secret": load_secret()}
     nvs_dir = ADUM / "build" / "nvs"
     nvs_dir.mkdir(parents=True, exist_ok=True)
     csv_path, bin_path = nvs_dir / f"{a.node}.csv", nvs_dir / f"{a.node}.bin"
-    build_csv(settings, csv_path)
+    build_csv(settings, csv_path, node_id)
     if a.dry_run:
         print(csv_path.read_text().replace(settings["espnow_secret"], "<secret>"))
     run(["docker", "run", "--rm", "-u", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",

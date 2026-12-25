@@ -11,6 +11,7 @@
 #error "CONFIG_ADUM_RTK_BASE uses UART1: it needs the USB-Serial/JTAG data port (CONFIG_DB_SERIAL_OPTION_JTAG, c3_usb/c3_base variant)"
 #endif
 
+#include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -21,6 +22,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
 #include "nvs.h"
 #ifdef CONFIG_ADUM_RTK_BASE_LOG_VPRINTF
 #include "driver/usb_serial_jtag.h"
@@ -37,6 +39,7 @@
 extern void db_send_to_all_radio_clients(uint8_t data[], uint16_t data_length);
 extern uint8_t db_get_mav_sys_id(void);
 extern uint8_t db_get_mav_comp_id(void);
+extern QueueHandle_t db_espnow_send_queue;   /* radio TX queue (main/db_esp_now.c): checked so log/tunnel never block */
 #endif
 
 static const char *TAG = "rtk_base";
@@ -51,6 +54,8 @@ static const char *TAG = "rtk_base";
 #define RB_REPLY_TIMEOUT_MS 3000
 #define RB_SILENCE_MS 5000       /* no bytes / no NAV-PVT for this long -> receiver reset assumed */
 #define RB_CNT_SLOTS 16
+#define RB_STATUS_MS 2000        /* BS status line interval [ms] */
+#define RB_CMD_ID MAV_CMD_USER_1 /* COMMAND_INT command; param1 = RB_ACT_* (adum_rtk_base.h) */
 
 /* ---------------------------------------------------------------- counters */
 
@@ -81,6 +86,13 @@ static struct {
 } s_rx;
 
 static bool s_ready;          /* BASE READY reached in this session */
+static const rtk_profile_t *s_prof = &RTK_PROFILES[RTK_PROFILE_DEFAULT];       /* receiver config of the running session */
+static const rtk_profile_t *s_prof_next = &RTK_PROFILES[RTK_PROFILE_DEFAULT];  /* selected; taken over at session start */
+static const char *s_state = "START";   /* session state for the BS status line */
+static bool s_restart;        /* remote command: end the running session and start a new one */
+static bool s_survey_req;     /* survey even if a stored position exists; kept in NVS until a survey succeeded */
+static uint32_t s_svin_max_s;       /* survey time limit [s] (set in rtk_base_task) */
+static uint32_t s_svin_acc_01mm = RTK_SVIN_ACC_LIMIT_01MM;   /* survey accuracy limit [0.1 mm] */
 
 static uint8_t s_rxbuf[256];
 static uint8_t s_txbuf[RB_TX_PAYLOAD_MAX + 8];
@@ -282,15 +294,77 @@ static void fr_push(uint8_t b)
     }
 }
 
+/* ---------------------------------------------------------------- task log over the radio */
+
+#ifdef CONFIG_ADUM_RTK_BASE_RADIO_LOG
+#define RL_RING 3072             /* log text waiting for the radio [bytes]; one stats block is ~0.9 kB */
+#define RL_CHUNK 50              /* STATUSTEXT text field [bytes] */
+#define RL_QUEUE_FREE 4          /* min free ESP-NOW TX queue slots (of 6): the log yields to RTCM and tunnel */
+
+static bool s_rl_on;             /* AIR mode */
+static TaskHandle_t s_rl_task;   /* only this task's lines are sent: ring and state need no lock */
+static char s_rl[RL_RING];
+static uint16_t s_rl_head, s_rl_n;     /* oldest byte, fill level */
+static uint16_t s_rl_id = 1;           /* STATUSTEXT id of the current line, never 0 */
+static uint8_t s_rl_seq;               /* chunk_seq within the line */
+static uint32_t s_rl_drop;             /* lines dropped: ring full */
+
+/** Queue one log line (colour codes and control characters removed); dropped as a whole if it does not fit. */
+static void rlog_put(const char *l)
+{
+    if (!s_rl_on || xTaskGetCurrentTaskHandle() != s_rl_task) return;
+    if (strlen(l) + 1 > (size_t)(RL_RING - s_rl_n)) { s_rl_drop++; return; }
+    bool esc = false;
+    for (; *l; l++) {
+        if (esc) { esc = *l != 'm'; continue; }
+        if (*l == 0x1B) { esc = true; continue; }
+        if (*l < 0x20 || *l > 0x7E) continue;
+        s_rl[(s_rl_head + s_rl_n++) % RL_RING] = *l;
+    }
+    s_rl[(s_rl_head + s_rl_n++) % RL_RING] = '\n';
+}
+
+/** Send at most one STATUSTEXT chunk (sender compid = base tunnel id) if the radio queue has room. Never blocks.
+ *  A line is a run of chunks with the same id; the first chunk shorter than 50 characters ends it. */
+static void rlog_send(void)
+{
+    static uint8_t buf[FASTMAVLINK_MSG_STATUSTEXT_FRAME_LEN_MAX];
+    static fmav_status_t st;
+    if (!s_rl_on || !s_rl_n || !db_espnow_send_queue || uxQueueSpacesAvailable(db_espnow_send_queue) < RL_QUEUE_FREE) return;
+    char t[RL_CHUNK + 1] = {0};
+    bool end = false;
+    for (int i = 0; i < RL_CHUNK && !end; ) {
+        char c = s_rl[s_rl_head];
+        s_rl_head = (s_rl_head + 1) % RL_RING; s_rl_n--;
+        if (c == '\n') end = true; else t[i++] = c;
+    }
+    uint16_t n = fmav_msg_statustext_pack_to_frame_buf(buf, db_get_mav_sys_id(), CONFIG_ADUM_GNSS_TUNNEL_BASE_COMPID,
+                                                       MAV_SEVERITY_INFO, t, s_rl_id, s_rl_seq, &st);
+    db_send_to_all_radio_clients(buf, n);
+    s_rl_seq++;
+    if (end) { s_rl_seq = 0; if (++s_rl_id == 0) s_rl_id = 1; }
+}
+#else
+/** Radio log disabled. */
+static void rlog_put(const char *l) { (void)l; }
+/** Radio log disabled. */
+static void rlog_send(void) {}
+#endif
+
 /* ---------------------------------------------------------------- UART helpers */
 
 static void tun_check(void);
+static void cmd_poll(bool allow);
+static void status_poll(void);
 
 /** Read bytes for up to timeout_ms (returns after the first chunk) and run them through the framer.
  *  Every wait of the sequence goes through here, so this is also where a GNSS tunnel request takes over (tun_check). */
 static void pump(uint32_t timeout_ms)
 {
     tun_check();
+    cmd_poll(true);
+    status_poll();
+    rlog_send();
     int n = uart_read_bytes(RB_UART, s_rxbuf, sizeof(s_rxbuf), pdMS_TO_TICKS(timeout_ms));
     if (n <= 0) return;
     s_rx.rx_ms = now_ms();
@@ -339,6 +413,8 @@ static bool wait_ack(uint8_t cls, uint8_t id, uint32_t timeout_ms, bool *nak)
 #ifdef CONFIG_ADUM_GNSS_TUNNEL
 #define RB_TUN_Q_LEN 16          /* queued tunnel requests (USB input task -> this task) */
 #define RB_TUN_READ_MS 5         /* UART read wait in passthrough [ms]: well below the 20 ms reply flush */
+#define RB_TUN_RADIO_FREE 2      /* min free ESP-NOW TX queue slots (of 6) to send a reply, same rule as the rover */
+#define RB_TUN_RADIO_WAIT_MS 50  /* max wait for such slots per reply [ms]; the 4 kB UART ring covers it */
 #define RB_TUN_USB_TIMEOUT_MS 20 /* max wait for space in the USB TX ring per reply [ms] */
 
 static gt_t s_gt;
@@ -349,9 +425,22 @@ static int tun_uart_write(const uint8_t *d, uint16_t n) { return uart_write_byte
 static uint32_t tun_get_baud(void) { uint32_t b = 0; uart_get_baudrate(RB_UART, &b); return b; }
 /** Set UART1 baud [bd]. */
 static void tun_set_baud(uint32_t b) { uart_set_baudrate(RB_UART, b); }
-/** Reply frame -> PC on the USB data port (the base is the GND node: its USB port is the GCS link). */
+/** Reply frame -> PC on the link the request came in on: own USB port, or radio (the GND node forwards it to its USB port).
+ *  Radio: dropped if the ESP-NOW TX queue stays nearly full, so RTCM never waits for tunnel data. */
 static bool tun_send(const uint8_t *f, uint16_t n)
 {
+#ifdef CONFIG_ADUM_RTK_BASE_ESPNOW
+    if (s_gt.src == GT_SRC_RADIO) {
+        if (!db_espnow_send_queue) return false;
+        int64_t end = esp_timer_get_time() + RB_TUN_RADIO_WAIT_MS * 1000;
+        while (uxQueueSpacesAvailable(db_espnow_send_queue) < RB_TUN_RADIO_FREE) {
+            if (esp_timer_get_time() >= end) return false;
+            vTaskDelay(1);
+        }
+        db_send_to_all_radio_clients((uint8_t *)f, n);
+        return true;
+    }
+#endif
     return usb_serial_jtag_write_bytes(f, n, pdMS_TO_TICKS(RB_TUN_USB_TIMEOUT_MS)) == n;
 }
 
@@ -363,6 +452,9 @@ static void tun_hold(void)
     s_tun_hold = true;
     ESP_LOGI(TAG, "GNSS tunnel: sequence paused, receiver owned by the PC (RTCM forwarding %s)", s_ready ? "on" : "off (not ready)");
     while (gt_poll(&s_gt)) {
+        cmd_poll(false);
+        status_poll();
+        rlog_send();
         int n = uart_read_bytes(RB_UART, s_rxbuf, sizeof(s_rxbuf), pdMS_TO_TICKS(RB_TUN_READ_MS));
         if (n <= 0) continue;
         s_iv.bytes += n;
@@ -386,18 +478,25 @@ static void tun_check(void)
     if (!s_tun_hold && gt_poll(&s_gt)) tun_hold();
 }
 
-bool adum_rtk_base_on_serial_control(const uint8_t *frame, uint16_t len) { return gt_hook(&s_gt, frame, len); }
+bool adum_rtk_base_on_serial_control(const uint8_t *frame, uint16_t len, bool from_radio)
+{
+    return gt_hook(&s_gt, frame, len, from_radio ? GT_SRC_RADIO : GT_SRC_USB);
+}
 #else
 /** Tunnel disabled. */
 static void tun_check(void) {}
-bool adum_rtk_base_on_serial_control(const uint8_t *frame, uint16_t len) { (void)frame; (void)len; return false; }
+bool adum_rtk_base_on_serial_control(const uint8_t *frame, uint16_t len, bool from_radio)
+{
+    (void)frame; (void)len; (void)from_radio;
+    return false;
+}
 #endif
 
 /** Wait ms without touching the receiver, but let a tunnel request take over (replaces a plain vTaskDelay). */
 static void idle_wait_ms(uint32_t ms)
 {
     int64_t end = now_ms() + ms;
-    while (now_ms() < end) { tun_check(); vTaskDelay(pdMS_TO_TICKS(20)); }
+    while (now_ms() < end && !s_restart) { tun_check(); cmd_poll(true); status_poll(); rlog_send(); vTaskDelay(pdMS_TO_TICKS(20)); }
 }
 
 /* ---------------------------------------------------------------- CFG-VALSET / VALGET */
@@ -530,7 +629,7 @@ static int verify_keys(const rtk_cfg_key_t *k, size_t n)
 /** Value of table key with the given name, or def if absent. */
 static uint32_t table_value(const char *name, uint32_t def)
 {
-    for (size_t i = 0; i < RTK_BASE_KEYS_N; i++) if (strcmp(RTK_BASE_KEYS[i].name, name) == 0) return RTK_BASE_KEYS[i].value;
+    for (size_t i = 0; i < s_prof->n; i++) if (strcmp(s_prof->keys[i].name, name) == 0) return s_prof->keys[i].value;
     return def;
 }
 
@@ -663,27 +762,23 @@ static bool step_reset(void)
 /** Write the signal plan alone; accept a late ACK via VALGET read-back; then wait 2 s. Return rejected count. */
 static int step_plan(void)
 {
-#if RTK_HAS_PLAN
-    int rej = write_keys(&RTK_PLAN_KEY, 1);
+    int rej = write_keys(&s_prof->plan, 1);
     if (rej) {
-        int v = read_key_u8(RTK_PLAN_KEY.key_id);
-        if (v == (int)RTK_PLAN_KEY.value) { ESP_LOGW(TAG, "signal plan: no ACK in time, read back OK (%d)", v); rej = 0; }
-        else ESP_LOGE(TAG, "signal plan read back %d, wanted %lu", v, (unsigned long)RTK_PLAN_KEY.value);
+        int v = read_key_u8(s_prof->plan.key_id);
+        if (v == (int)s_prof->plan.value) { ESP_LOGW(TAG, "signal plan: no ACK in time, read back OK (%d)", v); rej = 0; }
+        else ESP_LOGE(TAG, "signal plan read back %d, wanted %lu", v, (unsigned long)s_prof->plan.value);
     } else {
-        ESP_LOGI(TAG, "signal plan %lu ACKed", (unsigned long)RTK_PLAN_KEY.value);
+        ESP_LOGI(TAG, "signal plan %lu ACKed", (unsigned long)s_prof->plan.value);
     }
     pump_for(2000);   /* a plan change restarts tracking */
     return rej;
-#else
-    return 0;
-#endif
 }
 
 /** Step c: signal plan, then all keys. True if every key was accepted. */
 static bool step_config(void)
 {
     int rej = step_plan();
-    rej += write_keys(RTK_BASE_KEYS, RTK_BASE_KEYS_N);
+    rej += write_keys(s_prof->keys, s_prof->n);
     if (rej) snprintf(s_reason, sizeof(s_reason), "%d key(s) rejected", rej);
     else pump_for(500);
     return rej == 0;
@@ -693,10 +788,8 @@ static bool step_config(void)
 static bool step_verify_cfg(void)
 {
     int bad = 0;
-#if RTK_HAS_PLAN
-    bad += verify_keys(&RTK_PLAN_KEY, 1);
-#endif
-    bad += verify_keys(RTK_BASE_KEYS, RTK_BASE_KEYS_N);
+    bad += verify_keys(&s_prof->plan, 1);
+    bad += verify_keys(s_prof->keys, s_prof->n);
     if (bad) snprintf(s_reason, sizeof(s_reason), "%d key(s) differ from the table", bad);
     return bad == 0;
 }
@@ -720,7 +813,10 @@ static void log_stats(uint32_t ms);
 /** Step e: start survey-in (MODE=0 alone, then min dur / acc limit / MODE=1) and verify NAV-SVIN active with a fresh duration. */
 static bool step_survey_start(void)
 {
-    if (write_keys(RTK_SVIN_START_KEYS, 1) || (pump_for(1500), 0) || write_keys(RTK_SVIN_START_KEYS + 1, RTK_SVIN_START_KEYS_N - 1)) {
+    rtk_cfg_key_t k[RTK_SVIN_START_KEYS_N];
+    memcpy(k, RTK_SVIN_START_KEYS, sizeof(k));
+    for (int i = 0; i < RTK_SVIN_START_KEYS_N; i++) if (strcmp(k[i].name, "CFG_TMODE_SVIN_ACC_LIMIT") == 0) k[i].value = s_svin_acc_01mm;
+    if (write_keys(k, 1) || (pump_for(1500), 0) || write_keys(k + 1, RTK_SVIN_START_KEYS_N - 1)) {
         snprintf(s_reason, sizeof(s_reason), "receiver rejected the survey-in settings");
         return false;
     }
@@ -852,6 +948,155 @@ static bool pos_store(const rb_pos_t *r)
     return true;
 }
 
+#define RB_NVS_PROFILE "profile"     /* u8: rtk_profile_t.id */
+#define RB_NVS_SURVEY "survey_req"   /* u8: 1 = survey requested and not finished yet */
+
+/** Store one u8 setting in the adum_rtk namespace. Return true on success. */
+static bool setting_store(const char *key, uint8_t v)
+{
+    nvs_handle_t h;
+    esp_err_t e = nvs_open(RB_NVS_NS, NVS_READWRITE, &h);
+    if (e == ESP_OK) { e = nvs_set_u8(h, key, v); if (e == ESP_OK) e = nvs_commit(h); nvs_close(h); }
+    if (e != ESP_OK) ESP_LOGE(TAG, "storing %s failed: err %d", key, (int)e);
+    return e == ESP_OK;
+}
+
+/** Profile with this id, or NULL. */
+static const rtk_profile_t *profile_by_id(uint32_t id)
+{
+    for (int i = 0; i < RTK_PROFILES_N; i++) if (RTK_PROFILES[i].id == id) return &RTK_PROFILES[i];
+    return NULL;
+}
+
+/** Load profile and pending survey request from NVS (absent: defaults). */
+static void settings_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(RB_NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
+    uint8_t v = 0;
+    if (nvs_get_u8(h, RB_NVS_PROFILE, &v) == ESP_OK) {
+        const rtk_profile_t *p = profile_by_id(v);
+        if (p) s_prof_next = p; else ESP_LOGW(TAG, "stored profile id %u unknown: using %s", v, s_prof_next->name);
+    }
+    v = 0;
+    if (nvs_get_u8(h, RB_NVS_SURVEY, &v) == ESP_OK) s_survey_req = v != 0;
+    nvs_close(h);
+}
+
+/* ---------------------------------------------------------------- remote commands (MAVLink COMMAND_INT) and status line */
+
+typedef struct { fmav_command_int_t c; uint8_t sysid, compid; } rb_cmd_t;
+static QueueHandle_t s_cmd_q;
+
+bool adum_rtk_base_on_command(const uint8_t *frame, uint16_t len)
+{
+    if (!s_cmd_q || len < 12 || frame[0] != 0xFD || frame[7] != FASTMAVLINK_MSG_ID_COMMAND_INT || frame[8] || frame[9]) return false;
+    rb_cmd_t m = {.sysid = frame[5], .compid = frame[6]};
+    uint8_t n = frame[1];
+    if ((uint16_t)10 + n + 2 > len) return false;
+    memcpy(&m.c, frame + 10, n < sizeof(m.c) ? n : sizeof(m.c));   /* MAVLink 2 strips trailing zeros: rest stays 0 */
+    if (m.c.command != RB_CMD_ID || m.c.target_component != CONFIG_ADUM_GNSS_TUNNEL_BASE_COMPID ||
+        m.c.target_system != db_get_mav_sys_id()) return false;    /* the id must match: never act on a broadcast */
+    xQueueSend(s_cmd_q, &m, 0);                                    /* full: no ACK, the PC repeats the command */
+    return true;
+}
+
+/** Send one MAVLink frame to the PC: own USB port and, in AIR mode, the radio (dropped if the queue is nearly full). */
+static void out_frame(uint8_t *f, uint16_t n)
+{
+    usb_serial_jtag_write_bytes(f, n, 0);
+#ifdef CONFIG_ADUM_RTK_BASE_RADIO_LOG
+    if (s_rl_on && db_espnow_send_queue && uxQueueSpacesAvailable(db_espnow_send_queue) >= RB_TUN_RADIO_FREE) db_send_to_all_radio_clients(f, n);
+#endif
+}
+
+/** WGS84 geodetic [1e-7 deg, ellipsoidal height m] -> stored position record (ECEF). */
+static rb_pos_t pos_from_llh(int32_t lat_e7, int32_t lon_e7, double h, double acc_m)
+{
+    const double a = 6378137.0, e2 = 6.69437999014e-3, d2r = M_PI / 180e7;
+    double la = lat_e7 * d2r, lo = lon_e7 * d2r, n = a / sqrt(1 - e2 * sin(la) * sin(la));
+    const double x[3] = {(n + h) * cos(la) * cos(lo), (n + h) * cos(la) * sin(lo), (n * (1 - e2) + h) * sin(la)};
+    rb_pos_t r = {.magic = RB_POS_MAGIC, .version = RB_POS_VERSION, .acc_01mm = (uint32_t)(acc_m * 1e4)};
+    for (int i = 0; i < 3; i++) {
+        int64_t v = llround(x[i] * 1e4);
+        r.xyz_cm[i] = (int32_t)(v / 100); r.hp_01mm[i] = (int32_t)(v % 100);
+    }
+    return r;
+}
+
+/** Execute one command. Return the MAV_RESULT for the acknowledge. */
+static uint8_t cmd_exec(const fmav_command_int_t *c)
+{
+    rb_pos_t r;
+    switch ((int)c->param1) {
+        case RB_ACT_SURVEY:
+            if (!(c->param2 >= 0 && c->param2 <= 86400) || !(c->param3 >= 0 && c->param3 <= 100)) return MAV_RESULT_DENIED;
+            if (!setting_store(RB_NVS_SURVEY, 1)) return MAV_RESULT_FAILED;
+            s_svin_max_s = c->param2 >= 1 ? (uint32_t)c->param2 : RB_SVIN_MAX_S;
+            s_svin_acc_01mm = c->param3 > 0 ? (uint32_t)(c->param3 * 1e4f) : RTK_SVIN_ACC_LIMIT_01MM;
+            s_survey_req = true;
+            ESP_LOGI(TAG, "command: survey, max %lu s, accuracy limit %lu x0.1mm", (unsigned long)s_svin_max_s, (unsigned long)s_svin_acc_01mm);
+            break;
+        case RB_ACT_FIX_AT:
+            if (c->x < -900000000 || c->x > 900000000 || c->y < -1800000000 || c->y > 1800000000 || (c->x == 0 && c->y == 0) ||
+                !(c->z > -1000 && c->z < 10000) || !(c->param2 >= 0.0001f && c->param2 <= 100)) return MAV_RESULT_DENIED;
+            r = pos_from_llh(c->x, c->y, c->z, c->param2);
+            if (!pos_store(&r)) return MAV_RESULT_FAILED;
+            /* fall through */
+        case RB_ACT_FIX_STORED:
+            if (!pos_load(&r)) return MAV_RESULT_DENIED;
+            if (!setting_store(RB_NVS_SURVEY, 0)) return MAV_RESULT_FAILED;
+            s_survey_req = false;
+            ESP_LOGI(TAG, "command: fix at the stored position");
+            break;
+        case RB_ACT_PROFILE: {
+            const rtk_profile_t *p = c->param2 >= 1 && c->param2 <= 255 ? profile_by_id((uint32_t)c->param2) : NULL;
+            if (!p) return MAV_RESULT_DENIED;
+            if (!setting_store(RB_NVS_PROFILE, p->id)) return MAV_RESULT_FAILED;
+            s_prof_next = p;
+            ESP_LOGI(TAG, "command: rover profile %s", p->name);
+            break;
+        }
+        default: return MAV_RESULT_UNSUPPORTED;
+    }
+    s_restart = true;
+    return MAV_RESULT_ACCEPTED;
+}
+
+/** Take queued commands (base task). allow = false (GNSS tunnel active, PC owns the receiver): answered with "temporarily rejected". */
+static void cmd_poll(bool allow)
+{
+    static uint8_t buf[FASTMAVLINK_MSG_COMMAND_ACK_FRAME_LEN_MAX];
+    static fmav_status_t st;
+    static rb_cmd_t m;
+    if (!s_cmd_q || xQueueReceive(s_cmd_q, &m, 0) != pdTRUE) return;
+    uint8_t res = allow ? cmd_exec(&m.c) : MAV_RESULT_TEMPORARILY_REJECTED;
+    if (res != MAV_RESULT_ACCEPTED) ESP_LOGW(TAG, "command %d refused (MAV_RESULT %u)", (int)m.c.param1, res);
+    uint16_t n = fmav_msg_command_ack_pack_to_frame_buf(buf, db_get_mav_sys_id(), CONFIG_ADUM_GNSS_TUNNEL_BASE_COMPID, m.c.command, res,
+                                                        0, (int32_t)m.c.param1, m.sysid, m.compid, &st);
+    out_frame(buf, n);
+}
+
+/** Every RB_STATUS_MS one STATUSTEXT "BS <state> <profile> a<accuracy m> sv<satellites> r<RTCM frames sent since the last line>". */
+static void status_poll(void)
+{
+    static uint8_t buf[FASTMAVLINK_MSG_STATUSTEXT_FRAME_LEN_MAX];
+    static fmav_status_t st;
+    static int64_t last;
+    static uint32_t frames;
+    int64_t now = esp_timer_get_time() / 1000;
+    if (now - last < RB_STATUS_MS) return;
+    last = now;
+    uint32_t acc = s_fix_acc;
+    if (strcmp(s_state, "SURVEY") == 0) memcpy(&acc, s_rx.svin + 28, 4);
+    char t[51] = {0};
+    snprintf(t, sizeof(t), "BS %s %s a%.2f sv%u r%lu", s_tun_hold ? "TUNNEL" : s_state, s_prof->name, acc / 1e4,
+             s_rx.pvt_ok ? s_rx.pvt[23] : 0, (unsigned long)(s_fw_tot.frames - frames));
+    frames = s_fw_tot.frames;
+    out_frame(buf, fmav_msg_statustext_pack_to_frame_buf(buf, db_get_mav_sys_id(), CONFIG_ADUM_GNSS_TUNNEL_BASE_COMPID, MAV_SEVERITY_INFO,
+                                                         t, 0, 0, &st));
+}
+
 /** Verify the fixed mode just written (s_fix_keys): VALGET read-back, NAV-SVIN active=0, RTCM 1005 equal to s_fix_xyz (+-1 x 0.1 mm). */
 static bool verify_fixed(void)
 {
@@ -911,19 +1156,23 @@ static void store_surveyed(void)
 {
     rb_pos_t r = {RB_POS_MAGIC, RB_POS_VERSION, {s_surv_cm[0], s_surv_cm[1], s_surv_cm[2]},
                   {s_surv_hp[0], s_surv_hp[1], s_surv_hp[2]}, s_fix_acc};
-    if (pos_store(&r)) ESP_LOGI(TAG, "base position stored (accuracy %lu.%04lu m)", (unsigned long)(s_fix_acc / 10000), (unsigned long)(s_fix_acc % 10000));
+    if (!pos_store(&r)) return;
+    ESP_LOGI(TAG, "base position stored (accuracy %lu.%04lu m)", (unsigned long)(s_fix_acc / 10000), (unsigned long)(s_fix_acc % 10000));
+    s_survey_req = false;
+    setting_store(RB_NVS_SURVEY, 0);
 }
 
 /** Step f: wait for survey end (valid, or active and dur >= max time), fix the base at the mean and verify the fixed mode. */
 static bool step_survey_end(void)
 {
-    ESP_LOGI(TAG, "survey-in: until valid (<= %lu x0.1mm) or %lu s of observations", (unsigned long)RTK_SVIN_ACC_LIMIT_01MM, (unsigned long)RB_SVIN_MAX_S);
+    ESP_LOGI(TAG, "survey-in: until valid (<= %lu x0.1mm) or %lu s of observations", (unsigned long)s_svin_acc_01mm, (unsigned long)s_svin_max_s);
     const uint32_t epoch_ms = table_value("CFG_RATE_MEAS", 1000) * table_value("CFG_RATE_NAV", 1);
     int64_t started = now_ms(), last_log = 0;
     for (;;) {
         uint32_t seen = s_rx.svin_seq;
         int64_t end = now_ms() + 3000;
         while (now_ms() < end && s_rx.svin_seq == seen) pump(20);
+        if (s_restart) { snprintf(s_reason, sizeof(s_reason), "stopped by remote command"); return false; }
         if (s_rx.svin_seq == seen) { snprintf(s_reason, sizeof(s_reason), "no NAV-SVIN message for 3 s"); return false; }
         uint32_t dur, acc, obs; uint8_t valid, active;
         svin_fields(&dur, &acc, &obs, &valid, &active);
@@ -936,7 +1185,7 @@ static bool step_survey_end(void)
         if (valid) { ESP_LOGI(TAG, "survey valid after %lu s", (unsigned long)dur); break; }
         /* time limit counts only epochs with a position observation (cold start: none for ~30 s, run 093345Z) */
         uint32_t obs_s = (uint32_t)(((uint64_t)obs * epoch_ms) / 1000u);
-        if (active && obs_s >= RB_SVIN_MAX_S) {
+        if (active && obs_s >= s_svin_max_s) {
             ESP_LOGI(TAG, "survey time limit reached (%lu s with observations, %lu s total, %lu observations, meanAcc %lu.%04lu m)",
                      (unsigned long)obs_s, (unsigned long)dur, (unsigned long)obs, (unsigned long)(acc / 10000), (unsigned long)(acc % 10000));
             break;
@@ -995,6 +1244,9 @@ static void log_stats(uint32_t ms)
     ESP_LOGI(TAG, "espnow fwd: %lu RTCM frames, %lu MAVLink msgs, %lu B/s to radio, dropped %lu (>720 B) (total %lu frames, %lu msgs, %lu dropped)",
              (unsigned long)s_fw.frames, (unsigned long)s_fw.msgs, (unsigned long)(s_fw.bytes * 1000ull / ms), (unsigned long)s_fw.dropped,
              (unsigned long)s_fw_tot.frames, (unsigned long)s_fw_tot.msgs, (unsigned long)s_fw_tot.dropped);
+#ifdef CONFIG_ADUM_RTK_BASE_RADIO_LOG
+    if (s_rl_drop) ESP_LOGW(TAG, "radio log: %lu lines dropped (cumulative)", (unsigned long)s_rl_drop);
+#endif
     memset(&s_fw, 0, sizeof(s_fw));
 #endif
     if (s_rx.pvt_ok) {
@@ -1016,8 +1268,8 @@ static int check_rtcm_interval(uint32_t ms)
     const uint32_t epoch_ms = table_value("CFG_RATE_MEAS", 1000) * table_value("CFG_RATE_NAV", 1);
     static const char pfx[] = "CFG_MSGOUT_RTCM_3X_TYPE";
     int bad = 0;
-    for (size_t i = 0; i < RTK_BASE_KEYS_N; i++) {
-        const rtk_cfg_key_t *k = &RTK_BASE_KEYS[i];
+    for (size_t i = 0; i < s_prof->n; i++) {
+        const rtk_cfg_key_t *k = &s_prof->keys[i];
         if (k->value == 0 || strncmp(k->name, pfx, sizeof(pfx) - 1) != 0) continue;
         uint32_t type = (uint32_t)atoi(k->name + sizeof(pfx) - 1), cnt = 0;
         for (int j = 0; j < RB_CNT_SLOTS; j++) if (s_iv.rtcm[j].cnt && s_iv.rtcm[j].id == type) cnt = s_iv.rtcm[j].cnt;
@@ -1040,6 +1292,7 @@ static void run_monitor(void)
     memset(&s_iv, 0, sizeof(s_iv));
     for (;;) {
         pump(100);
+        if (s_restart) { ESP_LOGI(TAG, "remote command: restarting sequence"); return; }
         int64_t now = now_ms();
         if (now - s_rx.rx_ms > RB_SILENCE_MS) { ESP_LOGW(TAG, "no bytes from the receiver for 5 s: restarting sequence"); return; }
         if (now - s_rx.pvt_ms > RB_SILENCE_MS) { ESP_LOGW(TAG, "bytes arrive but no NAV-PVT for 5 s (receiver reset?): restarting sequence"); return; }
@@ -1081,11 +1334,16 @@ static void run_session(void)
 {
     int64_t t_sess = now_ms(), t;
     s_ready = false;
+    s_restart = false;
+    s_prof = s_prof_next;
+    s_state = "SEARCH";
     uart_flush_input(RB_UART);
     s_fr.mode = FR_IDLE;
     ESP_LOGI(TAG, "step a: baud search + MON-VER");
     t = now_ms(); baud_search();
     if (!step_result("a", step_mon_ver(), t)) return;
+    s_state = "CONFIG";
+    ESP_LOGI(TAG, "rover profile %s", s_prof->name);
     bool need_cfg = true;
     if (s_force_reset || s_fails >= 2) {
         ESP_LOGW(TAG, "path: reset fallback (%s)", s_force_reset ? "d/e failed before" : "2nd failed session");
@@ -1102,15 +1360,19 @@ static void run_session(void)
         t = now_ms(); if (!step_result("c", step_config(), t)) { s_force_reset = true; return; }
         t = now_ms(); if (!step_result("d", step_verify_cfg(), t)) { s_force_reset = true; return; }
     }
+    if (s_restart) return;
     rb_pos_t stored;
-    if (pos_load(&stored)) {
+    if (!s_survey_req && pos_load(&stored)) {
+        s_state = "FIXING";
         t = now_ms(); if (!step_result("f", step_fixed_stored(&stored), t)) return;   /* no survey */
     } else {
+        s_state = "SURVEY";
         t = now_ms(); if (!step_result("e", step_survey_start(), t)) { s_force_reset = true; return; }
         t = now_ms(); if (!step_result("f", step_survey_end(), t)) return;
         store_surveyed();
     }
     s_ready = true;
+    s_state = "READY";
     ESP_LOGI(TAG, "BASE READY ECEF [0.1 mm] X=%lld Y=%lld Z=%lld, accuracy %lu.%04lu m, %lld ms since session start, %lld ms since boot",
              (long long)s_fix_xyz[0], (long long)s_fix_xyz[1], (long long)s_fix_xyz[2], (unsigned long)(s_fix_acc / 10000),
              (unsigned long)(s_fix_acc % 10000), (long long)(now_ms() - t_sess), (long long)(esp_timer_get_time() / 1000));
@@ -1121,13 +1383,13 @@ static void run_session(void)
 }
 
 #ifdef CONFIG_ADUM_RTK_BASE_LOG_VPRINTF
-/** esp_log vprintf hook: write the log line straight to the USB-Serial/JTAG port. */
+/** esp_log vprintf hook: write the log line straight to the USB-Serial/JTAG port and queue it for the radio. */
 static int usb_vprintf(const char *fmt, va_list ap)
 {
     static char line[256];
     int n = vsnprintf(line, sizeof(line), fmt, ap);
     if (n > (int)sizeof(line) - 1) n = sizeof(line) - 1;
-    if (n > 0) usb_serial_jtag_write_bytes(line, n, 0);
+    if (n > 0) { usb_serial_jtag_write_bytes(line, n, 0); rlog_put(line); }
     return n;
 }
 #endif
@@ -1136,6 +1398,9 @@ static int usb_vprintf(const char *fmt, va_list ap)
 static void rtk_base_task(void *arg)
 {
     (void)arg;
+#ifdef CONFIG_ADUM_RTK_BASE_RADIO_LOG
+    s_rl_task = xTaskGetCurrentTaskHandle();
+#endif
     const uart_config_t cfg = {.baud_rate = CONFIG_ADUM_RTK_BASE_BAUD, .data_bits = UART_DATA_8_BITS,
                                .parity = UART_PARITY_DISABLE, .stop_bits = UART_STOP_BITS_1,
                                .flow_ctrl = UART_HW_FLOWCTRL_DISABLE, .source_clk = UART_SCLK_DEFAULT};
@@ -1147,11 +1412,15 @@ static void rtk_base_task(void *arg)
     ESP_LOGW(TAG, "TEST survey max %d s", CONFIG_ADUM_RTK_BASE_TEST_SURVEY_MAX_S);
 #endif
     ESP_LOGI(TAG, "UART1 %d bd, TX=GPIO%d RX=GPIO%d, %lu keys + plan", CONFIG_ADUM_RTK_BASE_BAUD,
-             CONFIG_ADUM_RTK_BASE_TX_PIN, CONFIG_ADUM_RTK_BASE_RX_PIN, (unsigned long)RTK_BASE_KEYS_N);
+             CONFIG_ADUM_RTK_BASE_TX_PIN, CONFIG_ADUM_RTK_BASE_RX_PIN, (unsigned long)s_prof->n);
+    s_svin_max_s = RB_SVIN_MAX_S;
+    settings_load();
     static const uint32_t backoff_s[] = {2, 5, 10, 30};   /* retry delays; last value stays */
     unsigned fails = 0;
     for (;;) {
         run_session();
+        if (s_restart) { s_fails = 0; continue; }
+        s_state = "WAIT";
         s_fails = s_ready ? 1 : s_fails + 1; fails = s_fails;
         uint32_t d = backoff_s[fails - 1 < 3 ? fails - 1 : 3];
         ESP_LOGW(TAG, "session ended, retry from step a in %lu s", (unsigned long)d);
@@ -1159,8 +1428,13 @@ static void rtk_base_task(void *arg)
     }
 }
 
-void adum_rtk_base_start(void)
+void adum_rtk_base_start(bool radio_is_air)
 {
+#ifdef CONFIG_ADUM_RTK_BASE_RADIO_LOG
+    s_rl_on = radio_is_air;
+#else
+    (void)radio_is_air;
+#endif
 #ifdef CONFIG_ADUM_RTK_BASE_LOG_VPRINTF
     esp_log_set_vprintf(usb_vprintf);
 #endif
@@ -1169,6 +1443,7 @@ void adum_rtk_base_start(void)
                           .send_frame = tun_send};
     gt_init(&s_gt, "base", CONFIG_ADUM_GNSS_TUNNEL_BASE_COMPID, &ops, RB_TUN_Q_LEN);
 #endif
+    s_cmd_q = xQueueCreate(4, sizeof(rb_cmd_t));
     if (xTaskCreate(rtk_base_task, "rtk_base", RB_TASK_STACK, NULL, 4, NULL) != pdPASS) {
         ESP_LOGE(TAG, "task creation failed");
     }
@@ -1177,7 +1452,13 @@ void adum_rtk_base_start(void)
 #else  /* !CONFIG_ADUM_RTK_BASE */
 #include "adum_rtk_base.h"
 /** Disabled build: nothing to start. */
-void adum_rtk_base_start(void) {}
+void adum_rtk_base_start(bool radio_is_air) { (void)radio_is_air; }
+/** Disabled build: never consumes a frame. */
+bool adum_rtk_base_on_command(const uint8_t *frame, uint16_t len) { (void)frame; (void)len; return false; }
 /** Disabled build: no tunnel, never consumes a frame. */
-bool adum_rtk_base_on_serial_control(const uint8_t *frame, uint16_t len) { (void)frame; (void)len; return false; }
+bool adum_rtk_base_on_serial_control(const uint8_t *frame, uint16_t len, bool from_radio)
+{
+    (void)frame; (void)len; (void)from_radio;
+    return false;
+}
 #endif

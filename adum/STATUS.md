@@ -1,4 +1,4 @@
-# STATUS (2026-12-24 15:45 UTC)
+# STATUS (2026-12-25)
 
 ## Context
 - ADUM ESP-NOW link: base (GND) → robot (AIR) RTCM; robot computer → aircraft (AIR, INAV) ADUM_GPS_PVT (inav `lib/main/MAVLink/adum.xml`, msg 13000); telemetry robot/aircraft → GS.
@@ -6,7 +6,10 @@
 - Branch `master+mst` = upstream master `74e3c61` + `adum/` + `components/adum_rtk_base/` (incl. shared `adum_gnss_tunnel.[ch]`) + `components/adum_rtk_rover/` + guarded hooks in `main/main.c` and `main/db_serial.c`. No `ground_station_RTK` code.
 - Rules: short functional tests (≤15 s captures); long/statistics runs only at milestone end. Mission = range: fix the link at range, never shorten it.
 
-## Active item: none. Proposed next: item 1 (owner to confirm)
+## Active item: none (PC dongle, base as AIR node, node ids, link reports, remote base control: done 2026-12-25, README)
+- Bench, indoor, dongle + base + robot: all 6 links -27..-45 dBm, 0 % loss; RTCM base -> robot AIR-to-AIR 8 frames/2 s, 0 CRC/incomplete; tunnel 4101 15/15 polls, 4102 120/120 NAV-PVT, probe 4/4; survey / fix / fix-at / profile over the radio, settings kept after restart.
+- NOT tested: outdoors / at range / RTK fix with this setup, two robots, aircraft node.
+- Before outdoor use: `adum_ctl.py survey` (stored position is an indoor survey, 26 m accuracy) and choose the profile (now f9p, robot has a UM626N).
 
 ## Next items (in order)
 1. ESP-NOW range fix. Done criterion: rover RTK FIXED with ≥ 95 % RTCM frames delivered at mission range (outdoor). Data 2026-12-21: ≤ 36 m ~100 %; 44-45 m RSSI -84..-91 dBm → 75-88 % frames, age up to 4 s, still FIXED; morning at robot range (same RSSI band) never FIXED. Options: RTCM packet repetition + dedup on robot (2x ≈ +0.5 kB/s, airtime ok), LR PHY 250/500 kbit/s (needs explicit `esp_wifi_config_espnow_rate`, all 3 nodes together; now 11B 1 Mbit/s default, "LR Mode is set" log misleading), antennas. Airtime now ~1.5 % (est.), 250 kbit/s + 3x RTCM ~12 %.
@@ -33,13 +36,16 @@ Change 2026-12-24: robot GNSS back to UM626N (see Results 2026-12-24); base stil
 
 | Node | Board | Firmware | Function |
 |---|---|---|---|
-| base (GND) | C3 `F0:9E:9E:AD:6D:94` | `c3_base` d53da5e | X20P on UART1 GPIO1/0 (115200, auto-baud), RAM config `adum/nodes/rtk_base.toml`; position stored in NVS `adum_rtk/base_pos` (outside survey 14:58, 2.9 m; moved antenna → `flash_node.py base --resurvey`); CRC-valid RTCM → GPS_RTCM_DATA → ESP-NOW (1005/1074/1094/1124 at 1 Hz). USB = data port + ESP log; GNSS tunnel compid 220 |
-| robot (AIR) | C3 `1C:DB:D4:EA:CC:D0` | `c3_rover` d53da5e | GPS_RTCM_DATA → reassembly, CRC24Q, stale 2 s → UART0 TX=GPIO10/RX=8 115200 → UM626N (binary NAV-PVT mode); NAV-PVT parsed (10 Hz); STATUSTEXT RV/RP/RA/RL/RT every 2 s → base. UART1 = MAVLink to robot computer (pins 21/20 ASSUMPTION, owner to confirm). Console USB; GNSS tunnel compid 221 |
+| gnd (GND, PC dongle, id 250) | C3 `F0:9E:9E:AD:6D:94` (former base) | `c3_usb` 2026-12-25 (uncommitted) | USB <-> ESP-NOW |
+| base (AIR, id 201) | C3 `1C:DB:D4:EA:EC:08` | `c3_base_air` 2026-12-25 (uncommitted) | X20P on UART1 GPIO10/8 (115200, auto-baud), RAM config `adum/nodes/rtk_base.toml`; position stored in NVS `adum_rtk/base_pos` (indoor survey 2026-12-25, 26 m: new survey needed outdoors; moved antenna → `flash_node.py base --resurvey`); CRC-valid RTCM → GPS_RTCM_DATA → ESP-NOW (1005/1074/1094/1124 at 1 Hz). USB = data port + ESP log; GNSS tunnel compid 220 |
+| robot (AIR, id 101) | C3 `1C:DB:D4:EA:CC:D0` | `c3_rover` 2026-12-25 (uncommitted) | GPS_RTCM_DATA → reassembly, CRC24Q, stale 2 s → UART0 TX=GPIO10/RX=8 115200 → UM626N (binary NAV-PVT mode); NAV-PVT parsed (10 Hz); STATUSTEXT RV/RP/RA/RL/RT every 2 s → base. UART1 = MAVLink to robot computer (pins 21/20 ASSUMPTION, owner to confirm). Console USB; GNSS tunnel compid 221 |
 
 Telemetry lines: `RV` fix/carrSoln (FIX/FLT/NONE)/d=diffSoln (unreliable)/sv/hAcc/vAcc m/pDOP/PVT age s/PVT Hz; `RP` lat/lon deg, hMSL m; `RA` per RTCM type age of last frame sent to rover s; `RL` per 2 s: frames, crc, incomplete, stale, uart_full, q_full, max gap s, ra/rg RSSI dBm (robot rx / base rx), l base lost pkts (cumulative); `RT` TX probe sent/replies/last reply, uptime s.
 Tools (`adum/tools/`, one port owner at a time): `f9p_rover_cfg.py [--apply]` (rover F9P config via tunnel 4102), `flash_node.py <node> [--fw-only|--nvs-only|--resurvey|--reset]`, `build_fw.sh <variant>` (one at a time), `usb_log.py`, `robot_telem.py`, `walk_log.py` (field test: live status line + raw/jsonl/status.csv/events.log, notes via Enter), `rtcm_rx_check.py`, `gnss_tunnel.py` (owns base USB; 4101 base X20P, 4102 rover; use `--fixed-baud` with tools that open at another baud), `rtcm_outage.py` (needs tunnel; X20P RTCM off/on in RAM: `--lead --outage --cycles --after --fix-log tunnel.log`, restores on Ctrl-C/SIGTERM). Base RTCM quality: fixme `esp32/tools/rtcm_quality.py rfc2217://localhost:4101`.
 
 ## Parked
+- `RL` ra/rg/l = robot <-> dongle; base -> robot RSSI is in the robot `LK` line.
+- Tunnel replies from the robot are still dropped when its radio queue is briefly full (base: fixed with a 50 ms wait).
 - With F9P: rover TX probe (`$CFGNMEA`, Unicore) never gets a reply (expected, u-blox); `RV` STATUSTEXT truncated at 50 chars when there is no fix (age/Hz fields lost).
 - F9P `CFG_NAVSPG_CONSTR_DGNSSTO` = 60 s vs robot stale limit 2 s; option: lower it. Optional: RXM-RTCM on UART1, drop unused HPPOSLLH/STATUS/RELPOSNED.
 - Robot telemetry is a 2 s snapshot: short events (flip, brief FLOAT) fall between samples. Option: robot sends worst-of-2 s (min sv, max hAcc, any non-FIX).

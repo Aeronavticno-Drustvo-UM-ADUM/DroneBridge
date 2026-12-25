@@ -1,0 +1,13 @@
+menu "ADUM node id and link reports"
+
+    config ADUM_NODE
+        bool "Fixed MAVLink system id per node (NVS adum_id) and periodic link reports (RSSI, loss per heard node)"
+        default n
+
+    config ADUM_NODE_REPORT_MS
+        int "Link report interval [ms]"
+        default 2000
+        range 500 60000
+        depends on ADUM_NODE
+
+endmenu

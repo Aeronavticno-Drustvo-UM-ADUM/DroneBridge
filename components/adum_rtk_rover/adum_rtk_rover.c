@@ -94,7 +94,7 @@ static bool tun_send(const uint8_t *f, uint16_t n)
 }
 #define TUN_ACTIVE() gt_active(&s_gt)
 
-bool adum_rtk_rover_on_serial_control(const uint8_t *frame, uint16_t len) { return gt_hook(&s_gt, frame, len); }
+bool adum_rtk_rover_on_serial_control(const uint8_t *frame, uint16_t len) { return gt_hook(&s_gt, frame, len, GT_SRC_RADIO); }
 #else
 #define TUN_ACTIVE() false
 /** Tunnel disabled: never consumes a frame. */

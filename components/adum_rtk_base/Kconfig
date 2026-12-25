@@ -34,6 +34,14 @@ menu "ADUM RTK base station"
         default n
         depends on ADUM_RTK_BASE
 
+    config ADUM_RTK_BASE_RADIO_LOG
+        bool "ESP-NOW AIR mode: also send the base task log over the radio (chunked MAVLink STATUSTEXT)"
+        default y
+        depends on ADUM_RTK_BASE_LOG_VPRINTF && ADUM_RTK_BASE_ESPNOW && ADUM_GNSS_TUNNEL
+        help
+            Sender component id = ADUM_GNSS_TUNNEL_BASE_COMPID. The PC tools (adum/tools/usb_log.py RadioLog) turn the
+            chunks back into log lines. Lowest priority: only sent while the ESP-NOW TX queue is nearly empty.
+
     config ADUM_RTK_BASE_ESPNOW
         bool "Forward CRC-valid RTCM3 frames as MAVLink GPS_RTCM_DATA over the DroneBridge radio (ESP-NOW)"
         default y

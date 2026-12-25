@@ -35,6 +35,10 @@
 #define FASTMAVLINK_ROUTER_LINKS_MAX  3
 #define FASTMAVLINK_ROUTER_COMPONENTS_MAX  5
 
+#ifdef CONFIG_ADUM_NODE
+#include "adum_node.h"
+#endif
+
 #define TAG "DB_MAV_MSGS"
 
 /**
@@ -51,6 +55,9 @@ uint8_t db_get_mav_comp_id() {
  * @return system ID for ESP32
  */
 uint8_t db_get_mav_sys_id() {
+#ifdef CONFIG_ADUM_NODE
+    if (adum_node_id() != 0) return adum_node_id();     // ADUM: fixed id per node
+#endif
     return DB_MAV_SYS_ID;
 }
 

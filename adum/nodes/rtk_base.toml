@@ -7,6 +7,10 @@
 #
 # Defaults below = the receiver's current values (read 2026-12-20), except where marked CHANGED.
 
+# Rover profiles: the base firmware contains all [profiles.*] (end of this file); switch at run time with
+# adum/tools/adum_ctl.py profile <name> (kept in the base NVS). default_profile = used until one was selected.
+default_profile = "f9p"
+
 [connection]
 baud = 115200                              # baud the receiver's UART2 uses now
 port = "UART2"                             # receiver port wired to the ESP: messages go out here
@@ -38,10 +42,10 @@ min_satellites = 3             # minimum satellites for a navigation solution
 # ---------------------------------------------------------------- constellations and signals
 # THESE SETTINGS DEPEND ON THE ROVER. Only signals that BOTH receivers track help RTK; other signals
 # only cost bandwidth, and a signal the rover needs but the base does not send slows the fix a lot.
-# Current profile (2026-12-23): **ZED-F9P rover** (adum/tools/f9p_rover_cfg.py: GPS L1/L2C, GAL E1/E5b, BDS B1I/B2I;
-# GLONASS/QZSS/SBAS off). Common signals: GPS L1C/A+L2C, GAL E1, BDS B1I -> only these are on below.
-# Previous profile: UM626N rover (GPS L1/L5, GAL E1/E5a, BDS B1I/B2a): l5, e5a, b2a = true, l2c = false.
-# Tested 2026-12-20 (um626n/docs/UM626N_reference.md §13.10): with this profile the rover re-fixes in ~3 s,
+# The switches that differ per rover are set in [profiles.*] at the end of this file and override the values here.
+#   f9p:    ZED-F9P (adum/tools/f9p_rover_cfg.py: GPS L1/L2C, GAL E1/E5b, BDS B1I/B2I): common GPS L1C/A+L2C, GAL E1, BDS B1I
+#   um626n: UM626N (GPS L1/L5, GAL E1/E5a, BDS B1I/B2a): all of them common
+# Tested 2026-12-20 (um626n/docs/UM626N_reference.md §13.10): with profile um626n the rover re-fixes in ~3 s,
 # GPS+BeiDou alone in 2.8 s (51 s with the X20P default plan, where BeiDou B1I is missing).
 #
 # How the X20P chooses signals (ZED-X20P integration manual UBXDOC-963802114-12901 R05 §2.2.4):
@@ -68,13 +72,13 @@ plan = 6        # CFG_SIGNAL_PLAN: 2 = SP2 (default), 6 = SP6, 1 = SP1. Written 
 [constellations.gps]
 enabled = true
 l1ca = true
-l2c = true      # F9P tracks L2C (UM626N profile: false)
-l5 = false      # F9P has no L5 (UM626N profile: true). L5 is flagged "unhealthy" (pre-operational), not used by the base itself
+l2c = true      # per profile
+l5 = false      # per profile. L5 is flagged "unhealthy" (pre-operational), not used by the base itself
 
 [constellations.galileo]
 enabled = true
 e1 = true
-e5a = false     # F9P has no E5a (UM626N profile: true); F9P E5b is not in any X20P plan
+e5a = false     # per profile
 e5b = false     # not in any X20P plan
 e6 = false      # UM626N has no E6 (also not in plan 6)
 
@@ -83,7 +87,7 @@ enabled = true
 b1 = true       # B1I: the BeiDou L1 signal the F9P and UM626N use (needs plan 6 or 1)
 b1c = false     # must be off, otherwise RTCM 1124 carries B1C instead of B1I
 b2 = false      # B2I: not in any X20P plan
-b2a = false     # F9P has no B2a (UM626N profile: true); F9P B2I is not in any X20P plan
+b2a = false     # per profile
 b3 = false      # UM626N has no B3I (also not in plan 6)
 
 [constellations.glonass]
@@ -148,3 +152,19 @@ MON-COMMS = 0  # port statistics (bytes, usage)
 # Any pyubx2 key name = raw value (no scaling), written as-is after everything above.
 [raw]
 # CFG_SIGNAL_HEALTH_L5 = 1    # use GPS L5 although flagged unhealthy (pre-operational), IM §2.2.5
+
+# ---------------------------------------------------------------- rover profiles (override the values above)
+# id = value of the remote command, never reuse or renumber.
+[profiles.f9p]
+id = 1
+[profiles.f9p.constellations]
+gps = {l2c = true, l5 = false}
+galileo = {e5a = false}
+beidou = {b2a = false}
+
+[profiles.um626n]
+id = 2
+[profiles.um626n.constellations]
+gps = {l2c = false, l5 = true}
+galileo = {e5a = true}
+beidou = {b2a = true}

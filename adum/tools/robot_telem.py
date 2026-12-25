@@ -3,10 +3,11 @@
 # requires-python = ">=3.11"
 # dependencies = ["pyserial>=3.5"]
 # ///
-"""Read robot telemetry (MAVLink STATUSTEXT RV/RP/RA/RL from components/adum_rtk_rover) on the base node's USB port.
+"""Read robot telemetry (MAVLink STATUSTEXT RV/RP/RA/RL from components/adum_rtk_rover) on the PC dongle (or base) USB port.
 
-Usage: uv run adum/tools/robot_telem.py [node|port, default base] [--duration s] [--out dir]
-The base writes everything it receives over the radio to its USB-Serial/JTAG port, mixed with its ESP log text.
+Usage: uv run adum/tools/robot_telem.py [node|port, default gnd = PC dongle] [--duration s] [--out dir]
+The node writes everything it receives over the radio to its USB-Serial/JTAG port; the base log comes as STATUSTEXT chunks
+(usb_log.RadioLog) through the dongle, or as plain ESP log text on the base's own port.
 This tool extracts MAVLink 2 STATUSTEXT (msgid 253, CRC_EXTRA 83) lines with prefix RV/RP/RA/RL/RT (robot) and the
 ESP log lines with tag rtk_base (base status); everything else is ignored. GPS_RTCM_DATA (233) is skipped.
 Port opened with DTR/RTS low (no C3 reset), see usb_log.py. Output: stdout (one line per update),
@@ -25,12 +26,14 @@ from pathlib import Path
 import serial
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from usb_log import ANSI, LINE, resolve_port  # noqa: E402
+from usb_log import ANSI, LINE, RadioLog, resolve_port  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 STATUSTEXT, CRC_EXTRA = 253, 83
 PREFIXES = ("RV", "RP", "RA", "RL", "RT")
+NODE_PREFIXES = ("LK", "BS")                                # link reports (all nodes), base status: printed, not robot data
 WARN_S = 5.0
+RADIO_LOG = RadioLog()
 BASE_TAG = re.compile(r"^[IWEDV] \(\d+\) rtk_base: ")
 
 
@@ -69,7 +72,10 @@ def extract(buf: bytearray):
         if msgid == STATUSTEXT and crc16(bytes([CRC_EXTRA]), crc16(body)) == want:
             pl = bytes(buf[i + 10:i + 10 + ln]).ljust(54, b"\0")
             text = pl[1:51].split(b"\0")[0].decode("latin-1")
-            frames.append((buf[i + 5], buf[i + 6], pl[0], text))
+            if any(pl[51:53]):                      # id != 0: chunk of a base log line -> back into the text stream
+                rest += RADIO_LOG.feed(buf[i + 6], pl)
+            else:
+                frames.append((buf[i + 5], buf[i + 6], pl[0], text))
             i += total
             continue
         rest.append(buf[i]); i += 1
@@ -117,7 +123,7 @@ def parse_line(t: str) -> dict:
 def main() -> None:
     """Read the port, print/save robot telemetry and base status."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("target", nargs="?", default="base")
+    ap.add_argument("target", nargs="?", default="gnd")
     ap.add_argument("--duration", type=float, default=0, help="seconds (0 = until Ctrl-C)")
     ap.add_argument("--out", type=Path)
     a = ap.parse_args()
@@ -149,6 +155,10 @@ def main() -> None:
                 frames, rest = extract(buf)
                 text = (text + rest)[-8192:]
                 for sysid, compid, sev, t in frames:
+                    if t.startswith(NODE_PREFIXES):
+                        jl.write(json.dumps({"t_s": round(now - t0, 3), "sysid": sysid, "text": t}) + "\n")
+                        print(f"{now - t0:7.1f}s [{sysid}] {t}", flush=True)
+                        continue
                     if not t.startswith(PREFIXES):
                         other_statustext += 1
                         continue
@@ -163,7 +173,7 @@ def main() -> None:
                            "sysid": sysid, "text": t, **d}
                     jl.write(json.dumps(rec) + "\n")
                     jl.flush()
-                    print(f"{now - t0:7.1f}s {t}", flush=True)
+                    print(f"{now - t0:7.1f}s [{sysid}] {t}", flush=True)
                 *lines, text = text.split(b"\n")
                 for ln in lines:
                     m = LINE.search(ANSI.sub("", ln.decode("latin-1")).replace("\r", ""))

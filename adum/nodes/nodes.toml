@@ -12,19 +12,25 @@ radio_dis_onarm = 0     # never switch the radio off on an armed heartbeat
 rep_rssi_dbm = 1        # RADIO_STATUS RSSI in dBm
 ant_use_ext = 0
 
-[nodes.gnd]             # base station
-usb_serial = "F0:9E:9E:AD:DC:FC"
+# id = MAVLink system id of the node (NVS adum_id): 1-99 aircraft (= autopilot id, leave id out: adopted from its heartbeat),
+# 101-149 robots/rovers, 201-219 bases, 250 PC dongle. 255 = ground control software on the PC. Unique per node.
+
+[nodes.gnd]             # PC dongle: the only GND node, plain DroneBridge, USB to the computer; talks to all AIR nodes
+id = 250
+usb_serial = "F0:9E:9E:AD:6D:94"   # former single-board base
 variant = "c3_usb"
 esp32_mode = 5          # ESP-NOW GND
 espnow_air2air = 0
 
-[nodes.base]            # base station with u-blox ZED-X20P on UART1 (GPIO1 TX, GPIO0 RX), RTK base task
-usb_serial = "F0:9E:9E:AD:6D:94"
-variant = "c3_base"
-esp32_mode = 5          # ESP-NOW GND
-espnow_air2air = 0
+[nodes.base]            # base station with u-blox ZED-X20P on UART1 (GPIO10 TX, GPIO8 RX = rover pinout), RTK base task
+id = 201
+usb_serial = "1C:DB:D4:EA:EC:08"
+variant = "c3_base_air"
+esp32_mode = 4          # ESP-NOW AIR: PC talks to it through node gnd; its RTCM reaches the robot AIR-to-AIR
+espnow_air2air = 1      # its own USB port still shows the robot telemetry (fallback)
 
 [nodes.robot]
+id = 101
 usb_serial = "1C:DB:D4:EA:CC:D0"   # ESP32-C3 (chip checked 2026-12-21); old bench board: F0:9E:9E:AD:DD:3C
 variant = "c3_rover"    # F2: UART0 raw RTCM to UM626N, UART1 MAVLink, log on USB-Serial/JTAG
 gpio_tx = 21            # ASSUMPTION: MAVLink UART1 to robot computer pins TBD by owner; RTCM to UM626N is UART0 GPIO10/8 (Kconfig)

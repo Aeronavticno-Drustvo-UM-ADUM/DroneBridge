@@ -166,6 +166,13 @@ uint8_t db_serial_tx_buffer_percent(void) {
  */
 void write_to_serial(const uint8_t data_buffer[], const unsigned int data_length) {
 #ifdef CONFIG_DB_SERIAL_OPTION_JTAG
+#ifdef CONFIG_ADUM_RTK_BASE
+    if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR) {
+        // ADUM base behind a separate GND node: USB is optional, never let an absent/idle USB host stall the radio side
+        usb_serial_jtag_write_bytes(data_buffer, data_length, 0);
+        return;
+    }
+#endif
     // Writes data from buffer to JTAG based serial interface
     int written = usb_serial_jtag_write_bytes(data_buffer, data_length, 20 / portTICK_PERIOD_MS);
     if (written != data_length) {
@@ -307,6 +314,20 @@ void db_parse_mavlink_from_radio(int *tcp_clients, udp_conn_list_t *udp_conns, u
                 continue;
             }
 #endif
+#ifdef CONFIG_ADUM_RTK_BASE
+            // ADUM GNSS tunnel request from the GND for the local base receiver (base in AIR mode): consumed
+            if (allow_local_endpoint_handling && result.res == FASTMAVLINK_PARSE_RESULT_OK &&
+                result.msgid == FASTMAVLINK_MSG_ID_SERIAL_CONTROL &&
+                adum_rtk_base_on_serial_control(parser->frame_buf, result.frame_len, true)) {
+                continue;
+            }
+            // ADUM base command (survey, fix, profile), accepted from the GND node only
+            if (allow_local_endpoint_handling && result.res == FASTMAVLINK_PARSE_RESULT_OK &&
+                result.msgid == FASTMAVLINK_MSG_ID_COMMAND_INT &&
+                adum_rtk_base_on_command(parser->frame_buf, result.frame_len)) {
+                continue;
+            }
+#endif
             if (db_mavlink_parse_result_is_forwardable(result.res)) {
                 // Another AIR's flow-control reports must not throttle the local FC.
                 const bool peer_air_to_fc = DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR &&
@@ -427,7 +448,12 @@ void db_read_serial_parse_mavlink(int *tcp_clients, udp_conn_list_t *udp_conns, 
 #ifdef CONFIG_ADUM_RTK_BASE
             // ADUM GNSS tunnel request for the local base receiver: consumed here, not sent over the radio
             if (result.res == FASTMAVLINK_PARSE_RESULT_OK && result.msgid == FASTMAVLINK_MSG_ID_SERIAL_CONTROL &&
-                adum_rtk_base_on_serial_control(mav_parser_rx_buf, result.frame_len)) {
+                adum_rtk_base_on_serial_control(mav_parser_rx_buf, result.frame_len, false)) {
+                continue;
+            }
+            // ADUM base command (survey, fix, profile)
+            if (result.res == FASTMAVLINK_PARSE_RESULT_OK && result.msgid == FASTMAVLINK_MSG_ID_COMMAND_INT &&
+                adum_rtk_base_on_command(mav_parser_rx_buf, result.frame_len)) {
                 continue;
             }
 #endif

@@ -6,6 +6,7 @@
 #   variant  c3_usb   ESP32-C3, data port = native USB (USB-Serial/JTAG)   [default]
 #            c3_uart  ESP32-C3, data port = UART1 (pins from NVS gpio_tx/gpio_rx)
 #            c3_base  c3_usb + RTK base task on UART1 (components/adum_rtk_base), ESP log on USB
+#            c3_base_air  c3_base with the receiver on GPIO10/8 (rover pinout); base as ESP-NOW AIR node behind the PC dongle
 #            c3_rover c3_uart + RTK rover output (components/adum_rtk_rover): UART0 GPIO10/8 raw RTCM, UART1 MAVLink, ESP log on USB-Serial/JTAG console
 #            c3_base_test  c3_base with survey max time 5 s (TEST ONLY)
 #   extra args replace "build" (e.g. "fullclean").
@@ -17,11 +18,12 @@ shift || true
 IMAGE=adum-idf:5.4.4
 
 case "$VARIANT" in
-  c3_usb)  TARGET=esp32c3; DEFAULTS=config_defaults/sdkconfig.defaults.USBSerial ;;
-  c3_uart) TARGET=esp32c3; DEFAULTS=config_defaults/sdkconfig.defaults ;;
-  c3_base) TARGET=esp32c3; DEFAULTS="config_defaults/sdkconfig.defaults.USBSerial;adum/config/sdkconfig.defaults.rtk_base" ;;
-  c3_rover) TARGET=esp32c3; DEFAULTS="config_defaults/sdkconfig.defaults;adum/config/sdkconfig.defaults.rtk_rover" ;;
-  c3_base_test) TARGET=esp32c3; DEFAULTS="config_defaults/sdkconfig.defaults.USBSerial;adum/config/sdkconfig.defaults.rtk_base;adum/config/sdkconfig.defaults.rtk_base_test" ;;
+  c3_usb)  TARGET=esp32c3; DEFAULTS="config_defaults/sdkconfig.defaults.USBSerial;adum/config/sdkconfig.defaults.adum_node" ;;
+  c3_uart) TARGET=esp32c3; DEFAULTS="config_defaults/sdkconfig.defaults;adum/config/sdkconfig.defaults.adum_node" ;;
+  c3_base) TARGET=esp32c3; DEFAULTS="config_defaults/sdkconfig.defaults.USBSerial;adum/config/sdkconfig.defaults.rtk_base;adum/config/sdkconfig.defaults.adum_node" ;;
+  c3_base_air) TARGET=esp32c3; DEFAULTS="config_defaults/sdkconfig.defaults.USBSerial;adum/config/sdkconfig.defaults.rtk_base;adum/config/sdkconfig.defaults.rtk_base_air;adum/config/sdkconfig.defaults.adum_node" ;;
+  c3_rover) TARGET=esp32c3; DEFAULTS="config_defaults/sdkconfig.defaults;adum/config/sdkconfig.defaults.rtk_rover;adum/config/sdkconfig.defaults.adum_node" ;;
+  c3_base_test) TARGET=esp32c3; DEFAULTS="config_defaults/sdkconfig.defaults.USBSerial;adum/config/sdkconfig.defaults.rtk_base;adum/config/sdkconfig.defaults.rtk_base_test;adum/config/sdkconfig.defaults.adum_node" ;;
   *) echo "unknown variant: $VARIANT" >&2; exit 2 ;;
 esac
 
@@ -30,6 +32,10 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
 fi
 
 BUILD=adum/build/$VARIANT
+# defaults only apply to a new sdkconfig: drop the generated one when a defaults file is newer
+for f in ${DEFAULTS//;/ }; do
+  if [ "$ROOT/$f" -nt "$ROOT/$BUILD/sdkconfig" ]; then rm -f "$ROOT/$BUILD/sdkconfig"; fi
+done
 ARGS=("$@"); [ ${#ARGS[@]} -eq 0 ] && ARGS=(build)
 docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$ROOT:/project" -w /project "$IMAGE" \
   idf.py -B "$BUILD" -D SDKCONFIG="$BUILD/sdkconfig" -D SDKCONFIG_DEFAULTS="$DEFAULTS" -D IDF_TARGET="$TARGET" "${ARGS[@]}"

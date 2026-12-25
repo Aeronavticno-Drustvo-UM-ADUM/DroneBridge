@@ -24,8 +24,40 @@ uv run adum/tools/link_test.py --duration 300 [--spread] [--reset]
 Variants: `c3_usb` (data over native USB, `config_defaults/sdkconfig.defaults.USBSerial`), `c3_uart` (data on UART1, pins
 `gpio_tx`/`gpio_rx` in NVS).
 
+## Topology (since 2026-12-25)
+PC -USB- `gnd` (dongle, plain `c3_usb`, the only GND node) -ESP-NOW- AIR nodes: `base`, `robot`, `aircraft`, ...
+- Base RTCM goes base -> robot directly (AIR-to-AIR, `espnow_air2air = 1` on both); it does not need the dongle or the PC.
+- Host tools open `gnd` by default. Base tunnel (4101) and base log go over the radio; the base's own USB port still gives
+  its log, the base tunnel and received telemetry, but not the rover tunnel (nodes accept tunnel requests only from the GND node).
+- USB on the base is needed only for flashing.
+- `c3_base` (receiver on GPIO1/0) = pinout of the former single-board base, no node uses it now.
+
+## Node ids and link reports
+Id = MAVLink system id, `id` in `nodes.toml`, stored in the node NVS (`adum_id`): written by a flash with settings, not by `--fw-only`.
+
+| Id | Nodes |
+|---|---|
+| 1-99 | aircraft: no `id` entry, adopted from the autopilot heartbeat |
+| 101-149 | robots / rovers (`robot` = 101) |
+| 201-219 | bases (`base` = 201) |
+| 250 | PC dongle; 255 = ground software on the PC |
+
+Add a robot: new `[nodes.robot2]` with its own `usb_serial` and `id = 102`, flash; select it with `gnss_tunnel.py --rover robot2`,
+`walk_log.py --robot robot2`. Every node reports every 2 s how it receives every other node (`LK` lines, component `adum_node`).
+
+## Remote control (`adum/tools/adum_ctl.py`, through the dongle)
+```sh
+uv run adum/tools/adum_ctl.py links                  # RSSI + loss, every receiver x sender
+uv run adum/tools/adum_ctl.py status                 # state, profile, position accuracy, satellites, RTCM frames per 2 s
+uv run adum/tools/adum_ctl.py survey [--max-time 300 --accuracy 1]   # old position is replaced only when it succeeds
+uv run adum/tools/adum_ctl.py fix                    # back to the stored position (also stops a survey)
+uv run adum/tools/adum_ctl.py fix-at LAT LON HEIGHT  # known point: deg, deg, ellipsoidal height m; replaces the stored one
+uv run adum/tools/adum_ctl.py profile f9p|um626n     # X20P signals for the rover type
+```
+Selections survive a base restart. Refused while a GNSS tunnel is open. Profiles: `[profiles.*]` in `nodes/rtk_base.toml`.
+
 ## RTK base station
-- Variant `c3_base` (node `base`): configures the X20P, surveys (<= 5 m or 120 s with observations), fixes the base and
+- Variant `c3_base_air` (node `base`, receiver on TX GPIO10 / RX GPIO8 like the rover; `c3_base` = same on GPIO1/0): configures the X20P, surveys (<= 5 m or 120 s with observations), fixes the base and
   stores the position in the ESP NVS (namespace `adum_rtk`); receiver writes stay in RAM.
 - Next boots skip the survey and use the stored position ("using stored base position").
 - `flash_node.py base --fw-only`: firmware update, stored position kept.
@@ -33,14 +65,14 @@ Variants: `c3_usb` (data over native USB, `config_defaults/sdkconfig.defaults.US
   Required after moving the base: no automatic distance check.
 
 ## GNSS UART tunnel (configure base X20P / robot UM626N from the PC)
-Variants `c3_base` and `c3_rover` (code `components/adum_rtk_base/adum_gnss_tunnel.[ch]`, used by both, Kconfig `ADUM_GNSS_TUNNEL*`). The PC talks
-MAVLink SERIAL_CONTROL (126, device GPS1) to the base USB port; `target_component` selects the receiver: 220 = base X20P
-(consumed by the base node), 221 = robot UM626N (base -> ESP-NOW -> robot). First request with flag EXCLUSIVE enters
+Variants `c3_base`, `c3_base_air` and `c3_rover` (code `components/adum_rtk_base/adum_gnss_tunnel.[ch]`, used by both, Kconfig `ADUM_GNSS_TUNNEL*`). The PC talks
+MAVLink SERIAL_CONTROL (126, device GPS1) to the dongle (`gnd`) USB port; `target_component` selects the receiver: 220 = base X20P
+(gnd -> ESP-NOW -> base), 221 = robot UM626N (gnd -> ESP-NOW -> robot). First request with flag EXCLUSIVE enters
 passthrough, a request without it or 30 s without requests leaves it (node UART baud restored). Meanwhile the base pauses
 its own config/verify sequence (task clock frozen) and keeps forwarding RTCM; the robot keeps writing RTCM to the rover
 (same task, never interleaved), pauses its TX probe and keeps sending telemetry.
 ```sh
-uv run adum/tools/gnss_tunnel.py                     # base USB port from nodes.toml; Ctrl-C ends
+uv run adum/tools/gnss_tunnel.py                     # dongle USB port from nodes.toml; Ctrl-C ends
 #   rfc2217://localhost:4101 = base X20P, rfc2217://localhost:4102 = robot UM626N (--raw: socket://)
 #   --fixed-baud: ignore the client's baud (rfc2217 clients default to 9600 bd if they do not set one)
 uv run adum/tools/gnss_tunnel.py --self-test         # offline check, no hardware
@@ -57,7 +89,7 @@ receives nothing over the tunnel (same as its parked rfc2217 issue with uartstre
 Bench 2026-12-21 (indoor, 1 m): base `--show` OK (0.5 s, 0 drop); rover NAV-PVT 10 Hz through the tunnel, probe
 `$CFGNMEA*00` -> `$Fail,1*3F`; `CFGMSG,0,3` no reply (rover in binary output); idle exit 30.7 s on both nodes.
 Outdoor 2026-12-21: RTCM keeps flowing during base and rover tunnels (robot `RL` 8 frames/2 s, 0 CRC). The host tool
-exits if the base USB port drops.
+exits if the USB port drops.
 
 ## Field tests (outdoor)
 ```sh
@@ -71,7 +103,7 @@ uv run adum/tools/rover_ant_check.py --label <antenna> [--duration 30]   # needs
 #   UM626N antenna check: rover UART1 -> NMEA in RAM (NAV-PVT stops until rover power cycle); ANTSTAT, CN0 per
 #   signal, SV, HDOP, GST -> adum/results/rover_ant/<label>_<UTC>/: raw.bin, summary.json (report 2026-12-24 in docs/)
 ```
-Both own the base USB (walk_log directly, rtcm_outage through the tunnel): never run them at the same time.
+Both own the dongle USB (walk_log directly, rtcm_outage through the tunnel): never run them at the same time.
 
 ## ESP32-C3 USB facts (found 2026-12-21)
 - Boards: ESP32-C3 rev 0.4, 4 MB embedded flash; firmware image header says 2 MB (upstream default), works.

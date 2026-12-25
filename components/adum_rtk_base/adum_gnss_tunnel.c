@@ -30,7 +30,7 @@ bool gt_init(gt_t *t, const char *name, uint8_t compid, const gt_ops_t *ops, uns
     return true;
 }
 
-bool gt_hook(gt_t *t, const uint8_t *frame, uint16_t len)
+bool gt_hook(gt_t *t, const uint8_t *frame, uint16_t len, gt_src_t src)
 {
     if (!t->q || len < GT_MAV2_HDR + 2 || frame[0] != GT_MAV2_STX) return false;
     uint32_t msgid = frame[7] | ((uint32_t)frame[8] << 8) | ((uint32_t)frame[9] << 16);
@@ -50,6 +50,7 @@ bool gt_hook(gt_t *t, const uint8_t *frame, uint16_t len)
     const uint8_t *b = pl + FASTMAVLINK_MSG_SERIAL_CONTROL_FIELD_BAUDRATE_OFS;
     r.baud = b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
     r.flags = flags;
+    r.src = src;
     r.count = pl[FASTMAVLINK_MSG_SERIAL_CONTROL_FIELD_COUNT_OFS];
     if (r.count > GT_DATA_MAX) r.count = GT_DATA_MAX;
     memcpy(r.data, pl + FASTMAVLINK_MSG_SERIAL_CONTROL_FIELD_DATA_OFS, r.count);
@@ -94,6 +95,7 @@ static void apply(gt_t *t, const gt_req_t *r)
     if (!t->active) {
         if (!excl) return;                                /* not in passthrough and not asked to enter: ignore */
         t->active = true;
+        t->src = r->src;
         t->sessions++;
         t->enter_ms = now;
         t->orig_baud = t->ops.uart_get_baud();
@@ -103,6 +105,7 @@ static void apply(gt_t *t, const gt_req_t *r)
         send_reply(t);                                    /* empty reply = "entered" */
     }
     t->last_req_ms = now;
+    t->src = r->src;
     if (r->baud && r->baud != t->ops.uart_get_baud()) {
         ESP_LOGI(TAG, "%s: receiver UART baud -> %lu", t->name, (unsigned long)r->baud);
         t->ops.uart_set_baud(r->baud);

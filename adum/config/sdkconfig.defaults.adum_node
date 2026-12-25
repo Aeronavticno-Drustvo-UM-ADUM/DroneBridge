@@ -1,0 +1,2 @@
+# All ADUM variants: fixed node id + link reports (components/adum_node)
+CONFIG_ADUM_NODE=y

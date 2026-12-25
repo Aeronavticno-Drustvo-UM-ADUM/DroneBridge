@@ -28,6 +28,9 @@
 
 #define GT_DATA_MAX 70           /* SERIAL_CONTROL data field [bytes] */
 
+/** Link a request came in on; the node sends the replies back on the same link (gt_t.src). */
+typedef enum { GT_SRC_RADIO = 0, GT_SRC_USB } gt_src_t;
+
 /** Node specific I/O, all called from the owner task. */
 typedef struct {
     /** Write n bytes to the receiver UART; return bytes accepted (fewer = dropped, counted). */
@@ -45,6 +48,7 @@ typedef struct {
     uint32_t baud;               /* requested receiver baud [bd], 0 = keep */
     uint8_t flags;               /* SERIAL_CONTROL_FLAG_* */
     uint8_t count;               /* valid bytes in data */
+    uint8_t src;                 /* gt_src_t */
     uint8_t data[GT_DATA_MAX];
 } gt_req_t;
 
@@ -56,6 +60,7 @@ typedef struct {
     QueueHandle_t q;
     /* owner task state */
     bool active;                 /* in passthrough */
+    gt_src_t src;                /* link of the latest request */
     int64_t last_req_ms;         /* last request taken from the queue [ms since boot] */
     int64_t enter_ms;            /* start of the current passthrough [ms since boot] */
     uint32_t orig_baud;          /* receiver UART baud before entering [bd], restored on exit */
@@ -75,9 +80,9 @@ bool gt_init(gt_t *t, const char *name, uint8_t compid, const gt_ops_t *ops, uns
 /**
  * Hook for the MAVLink input path (any task, never blocks): frame = one complete, CRC-checked MAVLink frame.
  * Returns true if it is a SERIAL_CONTROL (MAVLink 2, device GPS1) addressed to this tunnel: the caller must then
- * not forward or process it further. Requests are queued for the owner task.
+ * not forward or process it further. Requests are queued for the owner task. src = link the frame came in on.
  */
-bool gt_hook(gt_t *t, const uint8_t *frame, uint16_t len);
+bool gt_hook(gt_t *t, const uint8_t *frame, uint16_t len, gt_src_t src);
 
 /**
  * Owner task: process queued requests (enter/exit, baud, writes to the receiver), the idle timeout and the reply

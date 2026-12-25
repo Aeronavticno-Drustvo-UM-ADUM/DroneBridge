@@ -3,14 +3,14 @@
 # requires-python = ">=3.11"
 # dependencies = ["pyserial>=3.5"]
 # ///
-"""GNSS UART tunnel: PC tools talk to the base X20P and the robot UM626N through the base node's USB port.
+"""GNSS UART tunnel: PC tools talk to the base X20P and the robot UM626N through the PC dongle (node gnd).
 
-Usage: uv run adum/tools/gnss_tunnel.py [node|port, default base] [--base-port 4101] [--rover-port 4102] [--raw]
+Usage: uv run adum/tools/gnss_tunnel.py [node|port, default gnd] [--base-port 4101] [--rover-port 4102] [--raw]
        uv run adum/tools/gnss_tunnel.py --self-test
 
-Opens the base node USB port (node name from adum/nodes/nodes.toml or a /dev path; DTR/RTS low, no reset) and serves
-  rfc2217://localhost:4101  -> base receiver  (SERIAL_CONTROL target_component 220, consumed by the base node)
-  rfc2217://localhost:4102  -> rover receiver (target_component 221, base -> ESP-NOW -> robot node)
+Opens the PC dongle USB port (node name from adum/nodes/nodes.toml or a /dev path; DTR/RTS low, no reset) and serves
+  rfc2217://localhost:4101  -> base receiver  (SERIAL_CONTROL target_component 220, gnd -> ESP-NOW -> base node)
+  rfc2217://localhost:4102  -> rover receiver (target_component 221, gnd -> ESP-NOW -> robot node)
 (--raw: plain TCP, use socket://localhost:4101 instead). One client per port. While a client is connected the tool
 sends a keep-alive every --keepalive s (the node leaves passthrough after 30 s without one), maps the client's baud to
 the SERIAL_CONTROL baudrate field (--fixed-baud: ignore client baud, node keeps its baud) and sends flags=0 on client
@@ -36,10 +36,10 @@ import serial
 import serial.rfc2217
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from usb_log import ANSI, LINE, resolve_port  # noqa: E402
+from usb_log import ANSI, LINE, RadioLog, node_id, resolve_port  # noqa: E402
 
-MSG_SERIAL_CONTROL, MSG_STATUSTEXT = 126, 253
-CRC_EXTRA = {0: 50, 109: 185, 126: 220, 233: 35, 253: 83}   # HEARTBEAT, RADIO_STATUS, SERIAL_CONTROL, GPS_RTCM_DATA, STATUSTEXT
+MSG_SERIAL_CONTROL, MSG_STATUSTEXT, MSG_COMMAND_INT, MSG_COMMAND_ACK = 126, 253, 75, 77
+CRC_EXTRA = {0: 50, 75: 158, 77: 143, 109: 185, 126: 220, 233: 35, 253: 83}   # HEARTBEAT, COMMAND_INT, COMMAND_ACK, RADIO_STATUS, SERIAL_CONTROL, GPS_RTCM_DATA, STATUSTEXT
 DEV_GPS1 = 2                                                 # SERIAL_CONTROL_DEV_GPS1
 FLAG_REPLY, FLAG_RESPOND, FLAG_EXCLUSIVE = 1, 2, 4
 DATA_MAX = 70                                                # SERIAL_CONTROL data field [bytes]
@@ -135,7 +135,7 @@ class Link:
 
     def run(self) -> None:
         """Reader loop: dispatch SERIAL_CONTROL replies, print STATUSTEXT and ESP log lines."""
-        buf, text = bytearray(), b""
+        buf, text, rlog = bytearray(), b"", RadioLog()
         while not self.stop.is_set():
             data = self.ser.read(4096)
             if not data:
@@ -147,8 +147,10 @@ class Link:
                 if msgid == MSG_SERIAL_CONTROL:
                     sc = decode_serial_control(pl)
                     t = self.sinks.get(compid)
-                    if t and sc["flags"] & FLAG_REPLY and sc["device"] == DEV_GPS1:
+                    if t and t.target_sys in (0, sysid) and sc["flags"] & FLAG_REPLY and sc["device"] == DEV_GPS1:
                         t.on_reply(sc)
+                elif msgid == MSG_STATUSTEXT and any(pl.ljust(54, b"\0")[51:53]):
+                    text += rlog.feed(compid, pl)              # base log line chunk
                 elif msgid == MSG_STATUSTEXT and not self.quiet:
                     txt = pl.ljust(54, b"\0")[1:51].split(b"\0")[0].decode("latin-1")
                     log(f"[{sysid}:{compid}] {txt}")
@@ -405,7 +407,7 @@ def self_test() -> None:
 def main() -> None:
     """Parse arguments, open the base USB port, serve both tunnels."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("target", nargs="?", default="base", help="node name in nodes.toml or /dev path (default base)")
+    ap.add_argument("target", nargs="?", default="gnd", help="node name in nodes.toml or /dev path (default gnd = PC dongle; base = direct USB, base receiver only)")
     ap.add_argument("--host", default="127.0.0.1", help="listen address (default 127.0.0.1)")
     ap.add_argument("--base-port", type=int, default=4101, help="TCP port for the base receiver (0 = off)")
     ap.add_argument("--rover-port", type=int, default=4102, help="TCP port for the rover receiver (0 = off)")
@@ -413,7 +415,9 @@ def main() -> None:
     ap.add_argument("--fixed-baud", action="store_true", help="ignore client baud changes (node UART keeps its baud)")
     ap.add_argument("--keepalive", type=float, default=1.0, help="keep-alive interval while a client is connected [s]")
     ap.add_argument("--pace-ms", type=float, default=5.0, help="pause after each 70 B request to the node [ms]")
-    ap.add_argument("--target-sys", type=int, default=0, help="target_system of requests (0 = any node sysid)")
+    ap.add_argument("--base", default="base", help="base node name behind --base-port (id from nodes.toml)")
+    ap.add_argument("--rover", default="robot", help="rover node name behind --rover-port (id from nodes.toml)")
+    ap.add_argument("--target-sys", type=int, help="override the node ids (0 = any node; for firmware without adum_id)")
     ap.add_argument("--quiet", action="store_true", help="print tunnel events only (no robot STATUSTEXT / ESP log)")
     ap.add_argument("--self-test", action="store_true", help="offline self-test (no hardware), then exit")
     a = ap.parse_args()
@@ -428,9 +432,11 @@ def main() -> None:
         pass
     link = Link(ser, Packer(), a.quiet)
     log(f"gnss_tunnel: {ser.port}")
-    for name, port in (("base", a.base_port), ("rover", a.rover_port)):
+    for name, port, node in (("base", a.base_port, a.base), ("rover", a.rover_port, a.rover)):
         if port:
-            t = Tunnel(name, NODES[name], link, port, a.host, a.raw, a.fixed_baud, a.keepalive, a.pace_ms / 1000, a.target_sys)
+            tsys = node_id(node) if a.target_sys is None else a.target_sys
+            log(f"{name}: node {node}, id {tsys or 'any'}")
+            t = Tunnel(name, NODES[name], link, port, a.host, a.raw, a.fixed_baud, a.keepalive, a.pace_ms / 1000, tsys)
             threading.Thread(target=t.serve, daemon=True).start()
     try:
         link.run()

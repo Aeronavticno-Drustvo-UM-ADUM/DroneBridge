@@ -1,0 +1,4 @@
+# c3_base_air variant (on top of rtk_base): base board with the rover pinout, receiver UART on GPIO10/8.
+# Radio role (ESP-NOW AIR) comes from NVS: adum/nodes/nodes.toml, node base.
+CONFIG_ADUM_RTK_BASE_TX_PIN=10
+CONFIG_ADUM_RTK_BASE_RX_PIN=8

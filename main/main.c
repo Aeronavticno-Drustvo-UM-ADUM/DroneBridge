@@ -48,6 +48,9 @@
 #include "db_serial.h"
 #include "db_led_indicator.h"
 #include "globals.h"
+#ifdef CONFIG_ADUM_NODE
+#include "adum_node.h"
+#endif
 #ifdef CONFIG_ADUM_RTK_BASE
 #include "adum_rtk_base.h"
 #endif
@@ -848,8 +851,13 @@ void app_main() {
     }
     ESP_ERROR_CHECK(init_fs());
     db_start_control_module();
+#ifdef CONFIG_ADUM_NODE
+    if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR || DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND) {
+        adum_node_start(DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND);
+    }
+#endif
 #ifdef CONFIG_ADUM_RTK_BASE
-    adum_rtk_base_start();
+    adum_rtk_base_start(DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR);
 #endif
 #ifdef CONFIG_ADUM_RTK_ROVER
     adum_rtk_rover_start();

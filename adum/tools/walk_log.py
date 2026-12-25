@@ -5,10 +5,10 @@
 # ///
 """Walk test logger: carry the rover around, watch a human-readable status line, log everything for later analysis.
 
-Usage: uv run adum/tools/walk_log.py [node|port, default base] [--out dir] [--duration s]
+Usage: uv run adum/tools/walk_log.py [node|port, default gnd = PC dongle] [--out dir] [--duration s]
   Type a note + Enter at any time (e.g. "at gate") -> stored as a MARK with time and position. Ctrl-C ends the test.
 
-Reads the base node USB port (DTR/RTS low, no reset; nothing else may hold the port, e.g. gnss_tunnel.py).
+Reads the PC dongle USB port (DTR/RTS low, no reset; nothing else may hold the port, e.g. gnss_tunnel.py).
 One status line per robot telemetry cycle (2 s):
   time | RTK mode | hAcc | satellites | RTCM age per type (s since last frame) + frames | link RSSI robot/base + rating | distance to base | warnings
 Files in <out> (default adum/results/rtk_rover/walk_<UTC>/), written continuously (flushed per line):
@@ -18,7 +18,8 @@ Files in <out> (default adum/results/rtk_rover/walk_<UTC>/), written continuousl
   status.csv       one row per status line (what the screen shows)
   events.log       mode changes, link outages, warnings, MARK notes
   summary.json     written at the end: time per RTK mode, link stats, max distance per mode
-Link (DroneBridge ESP-NOW): RSSI at robot and base, RTCM frames/CRC/incomplete/stale/gap at the robot, robot->base packets
+Link (DroneBridge ESP-NOW): RSSI base -> robot (RTCM path, from the robot's LK report; column
+rssi_rtcm_dbm) and robot <-> PC dongle (rssi_robot_dbm / rssi_base_dbm), RTCM frames/CRC/incomplete/stale/gap at the robot, robot->base packets
 lost (base seq-gap counter, per 2 s), rover UART / robot queue full. Not available: noise floor, base->robot packet loss.
 RSSI rating ASSUMPTION (ESP-NOW 1 Mbit/s, own bench/outdoor experience): >= -70 good, -70..-80 ok, -80..-88 weak, < -88 bad.
 Expected RTCM frames per 2 s cycle = 2 x number of RTCM types seen (ASSUMPTION: base outputs every type at 1 Hz).
@@ -37,8 +38,9 @@ from pathlib import Path
 import serial
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from adum_ctl import parse_lk
 from robot_telem import PREFIXES, extract, parse_line
-from usb_log import ANSI, LINE, resolve_port
+from usb_log import ANSI, LINE, node_id, resolve_port
 
 ROOT = Path(__file__).resolve().parents[2]
 NO_DATA_S = 5.0
@@ -47,7 +49,7 @@ G, Y, R, B, N = "\033[32m", "\033[33m", "\033[31m", "\033[1m", "\033[0m"
 MODE_COLOR = {"FIXED": G, "FLOAT": Y}
 CSV_COLS = ["utc", "t_s", "mode", "fix", "carr", "sv", "h_acc_m", "v_acc_m", "pdop", "pvt_hz", "lat_deg", "lon_deg",
             "hmsl_m", "dist_m", "rtcm_age_max_s", "rtcm_ages_s", "rtcm_frames", "rtcm_expected", "crc_fail", "incomplete", "stale",
-            "max_gap_s", "rssi_robot_dbm", "rssi_base_dbm", "rssi_rating", "uart_full", "q_full", "to_base_lost", "gnd_lost_total", "robot_uptime_s", "warnings"]
+            "max_gap_s", "rssi_rtcm_dbm", "rssi_robot_dbm", "rssi_base_dbm", "rssi_rating", "uart_full", "q_full", "to_base_lost", "gnd_lost_total", "robot_uptime_s", "warnings"]
 
 
 def utc() -> str:
@@ -79,7 +81,9 @@ def mode_of(rv: dict) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("target", nargs="?", default="base", help="node name in nodes.toml or /dev path (default base)")
+    ap.add_argument("target", nargs="?", default="gnd", help="node name in nodes.toml or /dev path (default gnd)")
+    ap.add_argument("--robot", help="robot node name (nodes.toml); default: the first robot heard")
+    ap.add_argument("--base", default="base", help="base node name whose RSSI at the robot is shown")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--duration", type=float, default=0, help="seconds (0 = until Ctrl-C)")
     a = ap.parse_args()
@@ -111,6 +115,7 @@ def main() -> None:
     threading.Thread(target=lambda: [notes.append(x.strip()) for x in sys.stdin], daemon=True).start()
 
     buf, text = bytearray(), b""
+    robot, base_id = (node_id(a.robot) if a.robot else None), str(node_id(a.base))
     cur: dict = {}                  # latest parsed robot line per kind
     base_pos = None
     mode, mode_since = None, None
@@ -139,7 +144,17 @@ def main() -> None:
                 frames, rest = extract(buf)
                 text = (text + rest)[-8192:]
                 for sysid, _compid, _sev, t in frames:
+                    if t.startswith("LK") and sysid == robot:
+                        for peer, rssi, _lost, _exp in parse_lk(t):
+                            if peer == base_id:
+                                cur["rtcm_rssi"] = rssi
+                        continue
                     if not t.startswith(PREFIXES):
+                        continue
+                    if robot is None:
+                        robot = sysid
+                        event(f"ROBOT id {robot}")
+                    if sysid != robot:
                         continue
                     d = parse_line(t)
                     jl.write(json.dumps({"t_s": round(now - t0, 3), "utc": utc(), "sysid": sysid, "text": t, **d}) + "\n")
@@ -212,7 +227,8 @@ def show(cur: dict, base_pos, t_s: float, cw, sf, stats: dict) -> None:
     if base_pos and "lat_deg" in rp:
         dist = dist_m(base_pos[0], base_pos[1], rp["lat_deg"], rp["lon_deg"])
     rr, rb = rl.get("rssi_air_dbm"), rl.get("rssi_gnd_dbm")
-    worst = min((x for x in (rr, rb) if x is not None and -127 < x < 0), default=None)
+    rc_rssi = cur.get("rtcm_rssi")
+    worst = min((x for x in ((rc_rssi,) if rc_rssi is not None else (rr, rb)) if x is not None and -127 < x < 0), default=None)
     rating = rssi_rating(worst)
     warn = []
     if age_max is not None and age_max > 2.0:
@@ -250,7 +266,7 @@ def show(cur: dict, base_pos, t_s: float, cw, sf, stats: dict) -> None:
     hacc = f"{rv['h_acc_m']:.3f} m" if "h_acc_m" in rv else "-"
     print(f"{datetime.now():%H:%M:%S}  {c}{B}{m:7s}{N} hAcc {hacc:>9s}  sats {rv.get('sv', '-'):>2}  | "
           f"RTCM age s {ages_txt}, frames {frames if frames is not None else '-'}/{exp}  | "
-          f"RSSI robot {rr} base {rb} dBm {rc}{rating:4s}{N}  | "
+          f"RSSI base->robot {rc_rssi} dongle {rr}/{rb} dBm {rc}{rating:4s}{N}  | "
           f"dist {f'{dist:.0f} m' if dist is not None else '-':>6s}"
           + (f"  {R}{', '.join(warn)}{N}" if warn else ""), flush=True)
     cw.writerow({"utc": utc(), "t_s": round(t_s, 1), "mode": m, "fix": rv.get("fix"), "carr": rv.get("carr"),
@@ -259,7 +275,7 @@ def show(cur: dict, base_pos, t_s: float, cw, sf, stats: dict) -> None:
                  "hmsl_m": rp.get("hmsl_m"), "dist_m": round(dist, 1) if dist is not None else None,
                  "rtcm_age_max_s": age_max, "rtcm_ages_s": ages_txt, "rtcm_frames": frames, "rtcm_expected": exp,
                  "crc_fail": rl.get("crc_fail"), "incomplete": rl.get("incomplete"), "stale": rl.get("stale"),
-                 "max_gap_s": rl.get("max_gap_s"), "rssi_robot_dbm": rr, "rssi_base_dbm": rb, "rssi_rating": rating, "uart_full": rl.get("uart_full"), "q_full": rl.get("q_full"), "to_base_lost": lost,
+                 "max_gap_s": rl.get("max_gap_s"), "rssi_rtcm_dbm": rc_rssi, "rssi_robot_dbm": rr, "rssi_base_dbm": rb, "rssi_rating": rating, "uart_full": rl.get("uart_full"), "q_full": rl.get("q_full"), "to_base_lost": lost,
                  "gnd_lost_total": rl.get("gnd_rx_lost"), "robot_uptime_s": rt.get("uptime_s"), "warnings": "; ".join(warn)})
     sf.flush()
 
