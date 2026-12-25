@@ -12,6 +12,7 @@ import time
 from usb_log import node_names
 
 NO_CONTACT_S = 6.0        # 3 missed 2 s reports
+OLD_PVT_S = 3.0           # the robot receiver sends its position at 1-10 Hz
 OLD_RTCM_S = 3.0          # corrections arrive every 1 s; age is reported every 2 s
 REPORT_S = 2              # telemetry interval of the nodes [s] (Kconfig *_TELEM_MS, ADUM_NODE_REPORT_MS)
 EVENTS_SHOWN = 6
@@ -174,6 +175,8 @@ class LiveView:
         rows = []
         if "rx_bytes" in rv or not rv:
             rows.append(("GNSS receiver", f"{R}no position data from the receiver{N}"))
+        elif rv.get("pvt_age_s", 0) > OLD_PVT_S:             # the robot repeats the last values: do not show them as current
+            rows.append(("GNSS receiver", f"{R}no new position for {rv['pvt_age_s']:.0f} s or more{N}"))
         else:
             has_fix = rv.get("fix") not in ("NO", "TO", None)
             rtk, col = RTK.get(rv.get("carr"), ("unknown", Y))
@@ -240,6 +243,9 @@ class LiveView:
             elif "RV" in n and "RL" in n:
                 rv = n["RV"][1]
                 corr = self.corrections(n)[0].split(",")[0]
+                if rv.get("pvt_age_s", 0) > OLD_PVT_S:
+                    out[sysid] = f"{self.name(sysid)}: no new position from the receiver, corrections {corr}"
+                    continue
                 out[sysid] = f"{self.name(sysid)}: {FIX.get(rv.get('fix'), 'no receiver data')}, {RTK.get(rv.get('carr'), ('no RTK',))[0]}, corrections {corr}"
         return out
 

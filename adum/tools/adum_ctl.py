@@ -95,18 +95,29 @@ def links(p: Port, dur: float) -> int:
     return 0
 
 
+def command_payload(base: int, action: int, p2=0.0, p3=0.0, x=0, y=0, z=0.0) -> bytes:
+    """COMMAND_INT payload for a base; meaning of p2..z per action: RB_ACT_* in adum_rtk_base.h."""
+    return struct.pack("<ffffiifHBBBBB", action, p2, p3, 0.0, x, y, z, CMD, base, COMPID, 0, 0, 0)
+
+
+def parse_ack(sysid: int, compid: int, payload: bytes) -> tuple[int, int, int] | None:
+    """COMMAND_ACK of a base command -> (base id, action, MAV_RESULT); None = belongs to something else."""
+    a = payload.ljust(10, b"\0")
+    if compid != COMPID or struct.unpack_from("<H", a)[0] != CMD:
+        return None
+    return sysid, struct.unpack_from("<i", a, 4)[0], a[2]
+
+
 def command(p: Port, base: int, action: int, p2=0.0, p3=0.0, x=0, y=0, z=0.0) -> int:
     """Send one command (repeated until acknowledged, max 5 s). Return MAV_RESULT, or -1 without an answer."""
-    pl = struct.pack("<ffffiifHBBBBB", action, p2, p3, 0.0, x, y, z, CMD, base, COMPID, 0, 0, 0)
+    pl = command_payload(base, action, p2, p3, x, y, z)
     for _ in range(5):
         p.ser.write(p.pk.frame(MSG_COMMAND_INT, pl))
         end = time.monotonic() + 1.0
         while time.monotonic() < end:
             for m, s, c, a in p.frames():
-                a = a.ljust(10, b"\0")
-                if m == MSG_COMMAND_ACK and (s, c) == (base, COMPID) and struct.unpack_from("<H", a)[0] == CMD \
-                        and struct.unpack_from("<i", a, 4)[0] == action:
-                    return a[2]
+                if m == MSG_COMMAND_ACK and (ack := parse_ack(s, c, a)) and ack[:2] == (base, action):
+                    return ack[2]
     return -1
 
 

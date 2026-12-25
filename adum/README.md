@@ -45,6 +45,41 @@ Id = MAVLink system id, `id` in `nodes.toml`, stored in the node NVS (`adum_id`)
 Add a robot: new `[nodes.robot2]` with its own `usb_serial` and `id = 102`, flash; select it with `gnss_tunnel.py --rover robot2`,
 `walk_log.py --robot robot2`. Every node reports every 2 s how it receives every other node (`LK` lines, component `adum_node`).
 
+## Monitor page (`adum/tools/adum_gui.py`)
+```sh
+uv run adum/tools/adum_gui.py      # opens http://127.0.0.1:8027 (this PC only); Ctrl-C ends; --http-port, --no-browser, --self-test
+```
+One card each for dongle, base, airplane and every robot, plus the radio links. Shows all nodes of `nodes.toml` and any other node
+heard; device type from the id ranges above, so a new robot appears by itself. Owns the dongle USB port: other tools (also flashing the
+dongle) fail with "Device or resource busy" while it runs. Reconnects after the dongle was unplugged. Exit code 1 = page port in use.
+Base controls (buttons on the base card, each with a confirmation): survey, stored position, known position, rover profile = the
+`adum_ctl.py` commands below, same limits and answers. Survey and known position replace the stored position. Commands and answers are also
+printed on the console.
+
+### Diagnostics page (second tab, `adum/tools/gnss_diag.py`)
+Satellites of the base and all robots side by side: verdict, sky plot, C/N0 per signal, antenna and RF state, and the C/N0 difference for the
+same satellites (reference = base). For checking a rover and for comparing receivers and antennas. Uses the GNSS tunnel; corrections keep
+flowing, base commands are refused meanwhile. Start is refused while an airplane is armed.
+- u-blox (X20P, F9P): only polled, nothing changes in the receiver.
+- **UM626N: position output (NAV-PVT) stops during the run** (NMEA output, RAM only; set-up about 20 s). Stop or Ctrl-C sends the chip reset
+  `$RESET,1,h00` and checks that NAV-PVT returns (bench 2026-12-25: 0.7 s, position after a few seconds). If the page reports an error or the
+  program was killed: power cycle the receiver. `$RESET,0,h00` restarts the tracking only and keeps the NMEA output.
+- Verdict limits: median C/N0 per band >= 35 dB-Hz good, < 25 dB-Hz bad (as `rover_ant_check.py`); robots also need RTK FIXED for GOOD.
+
+Every run is recorded to `adum/results/gnss_diag/<UTC>[_title]/` (git-ignored):
+
+| File | Content |
+|---|---|
+| `session.json` | title, notes, antennas, receiver model + firmware + enabled signals, node settings, software commit, description and unit of every column |
+| `epochs.csv`, `signals.csv`, `rf.csv` | per second: solution; every satellite signal; antenna, interference, gain |
+| `events.csv` | state changes, set-up commands and replies, operator notes |
+| `telemetry.csv` | all status lines of all nodes (correction age, radio links, base state) and the base log |
+| `raw_<id>.bin`, `raw_<id>_index.csv`, `tx.csv` | every receiver byte with arrival time; every byte sent |
+| `summary.json` | per receiver: RTK shares, time to first FIXED, C/N0 per signal, difference to the reference; `gnss_diag.py summary <dir>` recomputes it |
+
+Each row has `utc` (PC clock) and `t_s` (seconds since start, monotonic; use it for time differences). Comparing: antennas on the same receiver model
+at the same time; receiver brands mainly by RTK results, their C/N0 values may be computed differently.
+
 ## Reading the tools
 On a terminal all tools print plain words. Start with `uv run adum/tools/robot_telem.py`: live screen with every robot, base and radio
 link (Ctrl-C ends, last view stays). Coded lines for debugging or scripts: `robot_telem.py --lines`, `gnss_tunnel.py --lines`,

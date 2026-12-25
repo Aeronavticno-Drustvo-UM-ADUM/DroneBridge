@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ADUM monitor</title>
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: light dark; --bg: light-dark(#f4f5f6, #16181b); --card: light-dark(#fff, #1f2226); --line: light-dark(#d9dce0, #353a40);
+  --text: light-dark(#1b1e22, #e6e8ea); --dim: light-dark(#5f6770, #9aa2ab);
+  --ok: light-dark(#17753a, #5fce86); --warn: light-dark(#8f5a00, #f0b429); --bad: light-dark(#b3261e, #ff8078); }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0 auto; max-width: 1400px; padding: 16px; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, sans-serif; }
+h1 { font-size: 20px; margin: 0; }
+h2 { font-size: 16px; margin: 24px 0 8px; }
+header { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 16px; }
+#cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: 12px; }
+.card, .table { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+.head { display: flex; justify-content: space-between; gap: 12px; }
+.name { font-weight: 600; font-size: 16px; }
+.dim { color: var(--dim); }
+dl { display: grid; grid-template-columns: 110px 1fr; gap: 3px 12px; margin: 10px 0 0; }
+dt { color: var(--dim); }
+dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.old dl { opacity: .55; }
+.ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); font-weight: 600; }
+.controls { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.result { margin-top: 8px; }
+.result:empty { display: none; }
+button, input, select { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; }
+button { cursor: pointer; }
+button:hover:enabled { border-color: var(--dim); }
+button:disabled { opacity: .5; cursor: default; }
+button.main { background: light-dark(#1f5fbf, #2f6fd0); border-color: transparent; color: #fff; }
+dialog { width: min(440px, calc(100vw - 32px)); background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 18px; }
+dialog::backdrop { background: rgb(0 0 0 / .45); }
+dialog h2 { margin: 0 0 8px; }
+dialog p { margin: 8px 0; }
+label { display: grid; grid-template-columns: 1fr 160px; align-items: center; gap: 12px; margin: 8px 0; }
+label input, label select { width: 100%; }
+.actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.table { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th { text-align: left; color: var(--dim); font-weight: 400; }
+th, td { padding: 4px 12px 4px 0; white-space: nowrap; }
+.num { text-align: right; }
+nav { display: flex; gap: 6px; margin-bottom: 16px; }
+nav button[aria-selected=true] { border-color: var(--text); font-weight: 600; }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 12px; }
+.bar form { display: flex; gap: 6px; flex: 1 1 260px; max-width: 460px; }
+.bar form input { flex: 1; min-width: 0; }
+.bands { display: flex; gap: 6px; }
+.bands button[aria-pressed=true] { border-color: var(--text); font-weight: 600; }
+.verdict { margin-top: 8px; font-weight: 600; }
+#receivers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); gap: 12px; }
+#receivers .card { max-width: 560px; }
+svg.sky { display: block; width: 100%; max-width: 380px; margin: 10px auto 0; }
+.sky .grid { fill: none; stroke: var(--line); }
+.sky text { font-size: 9.5px; text-anchor: middle; fill: var(--dim); }
+.sky .sat circle { stroke-width: 2; stroke: currentColor; fill: currentColor; }
+.sky .sat.unused circle { fill: var(--card); }
+.sky .sat .v { fill: #fff; font-weight: 600; }
+.sky .sat.m-warn .v { fill: #1b1e22; }
+.m-ok { color: light-dark(#2a78d6, #3987e5); } .m-warn { color: light-dark(#d99000, #c98500); } .m-bad { color: light-dark(#a3201a, #d03b3b); }
+.sky .sat.unused .v, .sky .sat.unused.m-warn .v { fill: var(--text); }
+.sky .sat .n { fill: var(--text); stroke: var(--card); stroke-width: 3px; paint-order: stroke; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--dim); font-size: 13px; margin: 6px 0; }
+.dot { display: inline-block; width: 11px; height: 11px; border-radius: 50%; border: 2px solid currentColor; background: currentColor; vertical-align: -1px; margin-right: 5px; }
+.dot.hollow { background: none; }
+.card table { margin-top: 8px; }
+.sum td { font-weight: 600; }
+#tip { position: fixed; z-index: 5; pointer-events: none; background: var(--card); border: 1px solid var(--dim); border-radius: 6px; padding: 6px 9px;
+  font-size: 13px; white-space: pre-line; max-width: 260px; }
+fieldset { border: 1px solid var(--line); border-radius: 6px; margin: 10px 0; padding: 6px 12px; }
+.pick { grid-template-columns: auto 1fr 190px; }
+.pick input[type=checkbox] { width: auto; }
+</style>
+</head>
+<body>
+<header><h1>ADUM monitor</h1><span id="state" class="dim" role="status">loading</span></header>
+<nav role="tablist"><button role="tab" id="tab-ops">Operation</button><button role="tab" id="tab-diag">Diagnostics</button></nav>
+<main id="ops">
+<div id="cards"></div>
+<h2>Radio links</h2>
+<div class="table"><table>
+<thead><tr><th>Sender</th><th>Receiver</th><th>Signal</th><th class="num">RSSI [dBm]</th><th class="num">Loss [%]</th></tr></thead>
+<tbody id="links"></tbody></table></div>
+</main>
+<main id="diag" hidden>
+<div class="bar"><button class="main" id="run">Start diagnostics</button><span id="run-state" role="status"></span>
+<form id="note" hidden><input name="text" maxlength="200" placeholder="Note, stored with time" aria-label="Note" required><button>Add note</button></form></div>
+<div id="diag-body" hidden>
+<div class="bar"><span class="dim">Frequency band</span><span class="bands" id="bands"></span>
+<span class="legend"><span><i class="dot m-ok"></i>35 dB-Hz or more</span><span><i class="dot m-warn"></i>25 to 34</span><span><i class="dot m-bad"></i>below 25</span>
+<span><i class="dot hollow"></i>not used for the position</span></span></div>
+<div id="receivers"></div>
+<div id="common-block"><h2>Same satellite, side by side</h2>
+<div class="table"><table><thead id="common-head"></thead><tbody id="common"></tbody></table></div></div>
+</div>
+</main>
+<div id="tip" hidden></div>
+<dialog id="diag-dialog" aria-labelledby="g-title"><form id="diag-form">
+<h2 id="g-title">Start diagnostics</h2>
+<p>For use on the ground. Base commands are refused meanwhile; corrections keep flowing.</p>
+<p class="bad">A UM626N robot sends no position and RTK status during the run. Stop resets its receiver to bring them back; always end the run with Stop.</p>
+<label>Title<input type="text" name="title" maxlength="200" placeholder="e.g. patch antenna"></label>
+<label>Place, weather, set-up<input type="text" name="notes" maxlength="200"></label>
+<fieldset><legend>Receivers and their antennas</legend><div id="g-receivers"></div></fieldset>
+<p id="g-error" class="bad"></p>
+<div class="actions"><button type="button" id="g-cancel">Cancel</button><button class="main" id="g-start">Start and record</button></div>
+</form></dialog>
+<dialog id="dialog" aria-labelledby="d-title"><form id="form">
+<h2 id="d-title"></h2><p id="d-text"></p><div id="d-fields"></div>
+<p id="d-armed" class="bad" hidden>An airplane is ARMED. This changes the corrections it depends on.</p>
+<div class="actions"><button type="button" id="d-cancel">Cancel</button><button class="main" id="d-send"></button></div>
+</form></dialog>
+<script>
+const TYPES = {gnd: "GND (PC dongle)", base: "Base (RTK)", robot: "Robot (RTK rover)", airplane: "Airplane", unknown: "Unknown device"};
+const CONTACT = {ok: "ok", lost: "bad", never: "dim"};
+const $ = id => document.getElementById(id);
+
+/** New element with class, text (never HTML) and children. */
+function el(tag, cls = "", text = "", children = []) {
+  const e = document.createElement(tag);
+  e.className = cls; e.textContent = text; e.append(...children);
+  return e;
+}
+
+const PAUSE = "Corrections pause until the base is READY again, so robots can lose RTK. ";
+/** Base commands: button, dialog text, send button, fields [key, label, default, min, max]. Limits as in adum_gui.py. */
+const COMMANDS = {
+  survey: {button: "Survey", title: "Measure the base position", send: "Start survey",
+    text: PAUSE + "The survey ends at the wanted accuracy or at the time limit. Its result then replaces the stored position. Do not move the antenna.",
+    fields: o => [["max_time_s", "Time limit [s]", o.survey.max_time_s, 1, 86400], ["accuracy_m", "Wanted accuracy [m]", o.survey.accuracy_m, 0.0001, 100]]},
+  fix: {button: "Stored position", title: "Use the stored position", send: "Use stored position",
+    text: PAUSE + "A running survey is stopped. Only correct if the antenna has not moved since the position was stored.", fields: () => []},
+  "fix-at": {button: "Known position", title: "Set a known position", send: "Set position",
+    text: PAUSE + "This overwrites the stored position. Enter the ellipsoidal height (WGS84), not the height above sea level that the robot card shows: they can differ by tens of metres.",
+    fields: () => [["lat_deg", "Latitude [deg]", "", -90, 90], ["lon_deg", "Longitude [deg]", "", -180, 180],
+      ["height_m", "Ellipsoidal height [m]", "", -999, 9999], ["accuracy_m", "Accuracy [m]", 0.1, 0.0001, 100]]},
+  profile: {button: "Rover profile", title: "Set the rover profile", send: "Set profile",
+    text: PAUSE + "Choose the GNSS receiver of the robots. The setting is kept after a restart.", fields: () => []},
+};
+const cards = new Map();      // device key -> card parts; kept between updates so that buttons keep focus and clicks
+let state = null, pending = null;
+
+/** Open the confirmation dialog of a base command. */
+function ask(base, action) {
+  const c = COMMANDS[action], dev = state.devices.find(d => d.id === base.id);
+  const inputs = c.fields(state.options).map(([key, label, value, min, max]) => {
+    const i = el("input");
+    Object.assign(i, {type: "number", name: key, step: "any", min, max, required: true, value});
+    return el("label", "", label, [i]);
+  });
+  if (action === "profile") {
+    const s = el("select", "", "", Object.keys(state.options.profiles).map(p => new Option(p.toUpperCase() + (p === dev?.profile ? " (now)" : ""), p)));
+    s.name = "profile";
+    if (dev?.profile) s.value = dev.profile;
+    inputs.push(el("label", "", "Receiver", [s]));
+  }
+  pending = {base, action};
+  $("d-title").textContent = `${c.title}: ${base.name}`;
+  $("d-text").textContent = c.text;
+  $("d-send").textContent = c.send;
+  $("d-fields").replaceChildren(...inputs);
+  $("d-armed").hidden = !state.armed;
+  $("dialog").showModal();
+}
+
+/** Send the confirmed command and show the answer on the card. */
+async function send(event) {
+  event.preventDefault();
+  const {base, action} = pending, req = {base: base.id, action};
+  for (const f of $("d-fields").querySelectorAll("input, select")) req[f.name] = f.type === "number" ? f.valueAsNumber : f.value;
+  $("dialog").close();
+  const show = (cls, text) => { base.result.className = "result " + cls; base.result.textContent = `${COMMANDS[action].button}: ${text}`; };
+  base.busy = true; enable(base);
+  show("dim", "sending");
+  try {
+    const r = await fetch("/api/command", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(req)});
+    if (!r.ok) throw new Error(`error ${r.status}`);
+    const a = await r.json();
+    show(a.ok ? "ok" : "bad", `${a.text} (${new Date().toLocaleTimeString("en-GB")})`);
+  } catch (e) {
+    show("bad", `no answer from the monitor program (${e.message}), check the base state`);
+  }
+  base.busy = false; enable(base);
+}
+
+/** Buttons work only while the base is in contact and no command is running. */
+function enable(c) { for (const b of c.buttons) b.disabled = c.busy || !c.contactOk; }
+
+/** Empty card of a device; fill() sets the values. */
+function newCard(d) {
+  const c = {id: d.id, name: d.name, busy: false, contact: el("div"), dl: el("dl"), result: el("div", "result"), buttons: []};
+  c.result.setAttribute("role", "status");
+  const title = el("div", "", "", [el("div", "name", TYPES[d.type]), el("div", "dim", d.name + (d.id ? `, id ${d.id}` : ""))]);
+  c.root = el("section", "", "", [el("div", "head", "", [title, c.contact]), c.dl]);
+  if (d.type === "base") {
+    c.buttons = Object.entries(COMMANDS).map(([action, cmd]) => {
+      const b = el("button", "", cmd.button);
+      b.type = "button"; b.onclick = () => ask(c, action);
+      return b;
+    });
+    c.root.append(el("div", "controls", "", c.buttons), c.result);
+  }
+  return c;
+}
+
+/** Update one card. */
+function fill(c, d) {
+  c.root.className = "card" + (d.old ? " old" : "");
+  c.contact.className = CONTACT[d.contact]; c.contact.textContent = d.contact_text;
+  c.dl.replaceChildren(...d.rows.flatMap(r => [el("dt", "", r.label), el("dd", r.level, r.text)]));
+  c.contactOk = d.contact === "ok";
+  enable(c);
+}
+
+/** Update all cards; the page structure changes only when devices appear or disappear. */
+function drawCards(devices) {
+  const shown = devices.map(d => {
+    const key = `${d.type}/${d.id}/${d.name}`;
+    if (!cards.has(key)) cards.set(key, newCard(d));
+    fill(cards.get(key), d);
+    return cards.get(key).root;
+  });
+  if (shown.length !== $("cards").children.length || shown.some((e, i) => e !== $("cards").children[i])) $("cards").replaceChildren(...shown);
+}
+
+/** Table row of one radio link. */
+function link(l) {
+  return el("tr", "", "", [el("td", "", l.from), el("td", "", l.to), el("td", l.level, l.text),
+    el("td", "num", l.rssi_dbm ?? "-"), el("td", "num", l.loss_pct ?? "-")]);
+}
+
+/** Fetch and draw the state once per second; without an answer the page is marked as stopped. */
+async function update() {
+  try {
+    const r = await fetch("/api/state", {signal: AbortSignal.timeout(3000)});
+    if (!r.ok) throw new Error(r.status);
+    const s = await r.json();
+    state = s;
+    drawCards(s.devices);
+    $("links").replaceChildren(...(s.links.length ? s.links.map(link) : [el("tr", "", "", [el("td", "dim", "no reports yet")])]));
+    $("state").className = "dim"; $("state").textContent = "updated " + new Date().toLocaleTimeString("en-GB");
+    $("cards").style.opacity = $("links").style.opacity = "";
+  } catch {
+    $("state").className = "bad"; $("state").textContent = "Monitor program not running, values are old";
+    $("cards").style.opacity = $("links").style.opacity = ".4";
+  }
+  $("tab-diag").textContent = "Diagnostics" + (state?.diag_running ? " (recording)" : "");
+  if (!$("diag").hidden) await updateDiag();
+  setTimeout(update, 1000);
+}
+
+// ---------------------------------------------------------------- diagnostics
+const BANDS = ["L1", "L5", "L2", "L6"];
+let diag = null, band = "L1", pointer = null;
+
+/** POST JSON; answer {ok, text}. */
+async function post(path, body) {
+  try {
+    const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    return r.ok ? await r.json() : {ok: false, text: `error ${r.status}`};
+  } catch (e) {
+    return {ok: false, text: `no answer from the monitor program (${e.message})`};
+  }
+}
+
+/** Level of a C/N0 value. */
+const level = cn0 => cn0 >= diag.limits.good ? "ok" : cn0 >= diag.limits.weak ? "warn" : "bad";
+const fixed = (v, n) => v == null ? "-" : v.toFixed(n);
+
+/** SVG element with attributes and children. */
+function svg(tag, attr = {}, children = [], text = "") {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const k in attr) e.setAttribute(k, attr[k]);
+  e.textContent = text; e.append(...children);
+  return e;
+}
+
+/** Sky plot: centre = overhead, edge = horizon, north up. Number in the mark = C/N0 in the chosen band. */
+function skyPlot(r) {
+  const C = 160, R = 132;
+  const ring = [0, 30, 60].map(e => svg("circle", {class: "grid", cx: C, cy: C, r: R * (90 - e) / 90}));
+  const cross = [svg("path", {class: "grid", d: `M${C - R} ${C}H${C + R}M${C} ${C - R}V${C + R}`})];
+  const names = [["N", C, 16], ["E", 308, C + 4], ["S", C, 313], ["W", 12, C + 4]].map(([t, x, y]) => svg("text", {x, y}, [], t));
+  const scale = [30, 60].map(e => svg("text", {x: C + 11, y: C - R * (90 - e) / 90 + 11}, [], e + "°"));
+  const shown = r.sky.filter(s => s.elev != null && s.azim != null && s.cn0[band]).sort((a, b) => a.cn0[band] - b.cn0[band]);
+  const sats = shown.map(s => {
+    const d = R * (90 - Math.max(0, s.elev)) / 90, a = s.azim * Math.PI / 180, x = C + d * Math.sin(a), y = C - d * Math.cos(a);
+    const tip = `${s.name} (${s.gnss})\n${s.signals.join(", ")} dB-Hz\nelevation ${s.elev}°, azimuth ${s.azim}°\n${s.used ? "used for the position" : "not used for the position"}`;
+    return svg("g", {class: `sat m-${level(s.cn0[band])}${s.used ? "" : " unused"}`, "data-tip": tip}, [svg("circle", {cx: x, cy: y, r: 9}),
+      svg("text", {class: "v", x, y: y + 3.4}, [], Math.round(s.cn0[band])), svg("text", {class: "n", x, y: y - 12}, [], s.name)]);
+  });
+  return svg("svg", {class: "sky", viewBox: "0 0 320 320", role: "img", "aria-label": `Sky plot of ${r.name}, ${shown.length} satellites in band ${band}`},
+    [...ring, ...cross, ...names, ...scale, ...sats]);
+}
+
+/** Card of one receiver. */
+function receiverCard(r) {
+  const s = r.solution, acc = v => v == null ? "-" : v < 1 ? `${(v * 100).toFixed(1)} cm` : `${v.toFixed(1)} m`;
+  const rows = [["State", r.state, r.live ? "" : "warn"]];
+  if (r.live) rows.push(["Position", s.fix ?? "not reported", ""],
+    ...(r.type === "robot" ? [["RTK", {fixed: "FIXED", float: "FLOAT", none: "none"}[s.rtk] ?? "-", {fixed: "ok", float: "warn"}[s.rtk] ?? "bad"]] : []),
+    ["Satellites used", s.sats_used ?? "-", ""], ["Accuracy", s.h_acc_m == null ? "-" : `horizontal ${acc(s.h_acc_m)}, vertical ${acc(s.v_acc_m)}`, ""]);
+  if (r.live && r.type === "robot") rows.push(["PDOP", fixed(s.pdop, 2), ""]);
+  if (r.antenna) rows.push(["Antenna", r.antenna, ["OK", "unknown", "starting"].includes(r.antenna) ? "" : "bad"]);
+  for (const b of r.rf.filter(b => b.agc_pct != null)) rows.push([`RF input ${b.block + 1}`, `interference ${b.jamming_ind} of 255, gain ${b.agc_pct.toFixed(0)} %`, ""]);
+  if (r.live) rows.push(["Data received", `${r.received_pct} %`, r.received_pct < 80 ? "warn" : ""]);
+  const card = el("section", "card", "", [el("div", "name", `${TYPES[r.type]}: ${r.name}, id ${r.id}`),
+    el("div", "dim", [r.model, r.antenna_name && `antenna: ${r.antenna_name}`].filter(Boolean).join(", ") || "receiver not identified yet"),
+    el("div", `verdict ${r.level}`, r.verdict), el("dl", "", "", rows.flatMap(([k, v, c]) => [el("dt", "", k), el("dd", c, String(v))]))]);
+  if (!r.live) return card;
+  const lost = r.sky.filter(s => s.elev == null && s.cn0[band]).map(s => `${s.name} ${Math.round(s.cn0[band])}`);
+  card.append(skyPlot(r), ...(lost.length ? [el("div", "dim", `Direction not known: ${lost.join(", ")}`)] : []),
+    el("table", "", "", [el("thead", "", "", [el("tr", "", "", [el("th", "", "Signal"), el("th", "num", "Satellites"), el("th", "num", "C/N0 [dB-Hz]"), el("th", "num", "35 or more")])]),
+      el("tbody", "", "", r.signals.map(x => el("tr", "", "", [el("td", "", x.signal), el("td", "num", String(x.sats)),
+        el("td", "num " + level(x.median), fixed(x.median, 0)), el("td", "num", `${x.good_pct} %`)])))]));
+  return card;
+}
+
+/** Table of satellites that several receivers see. */
+function commonTable() {
+  const c = diag.common, name = id => diag.receivers.find(r => r.id === id).name, [ref, ...others] = c.ids;
+  $("common-block").hidden = c.ids.length < 2;
+  if (c.ids.length < 2) return;
+  $("common-head").replaceChildren(el("tr", "", "", [el("th", "", "Satellite"), el("th", "num", "Elevation [°]"), el("th", "", "Signal"),
+    ...c.ids.map(i => el("th", "num", `${name(i)} [dB-Hz]`)), ...others.map(i => el("th", "num", `${name(i)} - ${name(ref)} [dB]`))]));
+  const sign = v => v == null ? "-" : (v > 0 ? "+" : "") + v.toFixed(1);
+  const signals = [...new Set(c.median_diff.filter(d => d.band === band).map(d => d.signal))];
+  const sums = signals.map(s => el("tr", "sum", "", [el("td", "", "Median"), el("td"), el("td", "", s), ...c.ids.map(() => el("td")),
+    ...others.map(i => { const d = c.median_diff.find(d => d.id === i && d.signal === s); return el("td", "num", d ? `${sign(d.diff_db)} (${d.sats} sat.)` : "-"); })]));
+  const rows = c.rows.filter(r => r.band === band).map(r => el("tr", "", "", [el("td", "", r.sat), el("td", "num", fixed(r.elev, 0)), el("td", "", r.signal),
+    ...c.ids.map(i => el("td", "num" + (r.cn0[i] == null ? "" : " " + level(r.cn0[i])), fixed(r.cn0[i], 0))),
+    ...others.map(i => el("td", "num", r.cn0[i] == null || r.cn0[ref] == null ? "-" : sign(r.cn0[i] - r.cn0[ref])))]));
+  $("common").replaceChildren(...(rows.length ? [...sums, ...rows] : [el("tr", "", "", [el("td", "dim", "none in this band")])]));
+}
+
+/** Text next to the pointer; redrawn marks are looked up again. */
+function showTip() {
+  const e = pointer && document.elementFromPoint(pointer.x, pointer.y)?.closest("[data-tip]");
+  $("tip").hidden = !e;
+  if (!e) return;
+  $("tip").textContent = e.dataset.tip;
+  $("tip").style.left = Math.min(pointer.x + 14, innerWidth - 270) + "px";
+  $("tip").style.top = Math.min(pointer.y + 14, innerHeight - 100) + "px";
+}
+
+/** Draw the diagnostics page. */
+function drawDiag() {
+  const run = diag.running;
+  $("run").textContent = run ? "Stop" : "Start diagnostics";
+  $("note").hidden = $("diag-body").hidden = !run;
+  if (!run) return;
+  $("run-state").className = diag.error ? "bad" : "";
+  $("run-state").textContent = diag.error ? `RECORDING ERROR: ${diag.error}`
+    : `Recording ${Math.floor(diag.elapsed_s / 60)}:${String(diag.elapsed_s % 60).padStart(2, "0")} to ${diag.folder}`;
+  const present = BANDS.filter(b => b === band || b === "L1" || diag.receivers.some(r => r.signals.some(s => s.band === b)));
+  if ([...$("bands").children].map(b => b.textContent).join() !== present.join()) $("bands").replaceChildren(...present.map(b => {
+    const e = el("button", "", b); e.type = "button"; e.onclick = () => { band = b; drawDiag(); }; return e; }));
+  for (const b of $("bands").children) b.setAttribute("aria-pressed", b.textContent === band);
+  $("receivers").replaceChildren(...diag.receivers.map(receiverCard));
+  commonTable();
+  showTip();
+}
+
+/** Fetch and draw the diagnostics state. */
+async function updateDiag() {
+  try {
+    const r = await fetch("/api/diag", {signal: AbortSignal.timeout(3000)});
+    if (!r.ok) throw new Error(r.status);
+    diag = await r.json();
+    $("diag-body").style.opacity = "";
+    drawDiag();
+  } catch { $("diag-body").style.opacity = ".4"; }
+}
+
+/** Start dialog, or stop the run. */
+async function runButton() {
+  if (diag?.running) {
+    $("run").disabled = true; $("run-state").className = ""; $("run-state").textContent = "stopping";
+    const a = await post("/api/diag/stop", {});
+    await updateDiag();
+    $("run").disabled = false;
+    $("run-state").className = a.ok && !a.text.includes("ERROR") ? "ok" : "bad"; $("run-state").textContent = a.text;
+    return;
+  }
+  const found = (state?.devices ?? []).filter(d => ["base", "robot"].includes(d.type) && d.contact === "ok");
+  $("g-receivers").replaceChildren(...(found.length ? found.map(d => {
+    const box = el("input"), ant = el("input");
+    Object.assign(box, {type: "checkbox", checked: true, value: d.id, name: "receiver"});
+    Object.assign(ant, {type: "text", maxLength: 200, placeholder: "antenna", name: "antenna"});
+    ant.setAttribute("aria-label", `Antenna of ${d.name}`);
+    return el("label", "pick", "", [box, el("span", "", `${d.name}, id ${d.id}`), ant]);
+  }) : [el("p", "warn", "No base or robot in contact.")]));
+  $("g-error").textContent = state?.armed ? "An airplane is ARMED: diagnostics cannot be started." : "";
+  $("g-start").disabled = !found.length || !!state?.armed;
+  $("diag-dialog").showModal();
+}
+
+/** Send the start request. */
+async function startDiag(event) {
+  event.preventDefault();
+  const f = $("diag-form"), receivers = [...$("g-receivers").children].filter(l => l.querySelector("[name=receiver]")?.checked)
+    .map(l => ({id: Number(l.querySelector("[name=receiver]").value), antenna: l.querySelector("[name=antenna]").value}));
+  $("g-start").disabled = true;
+  const a = await post("/api/diag/start", {title: f.elements.title.value, notes: f.elements.notes.value, receivers});
+  $("g-start").disabled = false;
+  if (!a.ok) { $("g-error").textContent = a.text; return; }
+  $("diag-dialog").close();
+  updateDiag();
+}
+
+/** Store an operator note. */
+async function addNote(event) {
+  event.preventDefault();
+  const i = $("note").elements.text, a = await post("/api/diag/note", {text: i.value});
+  if (a.ok) i.value = "";
+  i.placeholder = a.text;
+}
+
+/** Show one of the two pages (also in the address: #diag). */
+function showTab() {
+  const d = location.hash === "#diag";
+  $("ops").hidden = d; $("diag").hidden = !d;
+  $("tab-ops").setAttribute("aria-selected", !d); $("tab-diag").setAttribute("aria-selected", d);
+  if (d) updateDiag();
+}
+$("tab-ops").onclick = () => { location.hash = ""; };
+$("tab-diag").onclick = () => { location.hash = "diag"; };
+addEventListener("hashchange", showTab);
+addEventListener("pointermove", e => { pointer = {x: e.clientX, y: e.clientY}; showTip(); });
+$("run").onclick = runButton;
+$("diag-form").onsubmit = startDiag;
+$("g-cancel").onclick = () => $("diag-dialog").close();
+$("note").onsubmit = addNote;
+showTab();
+$("form").onsubmit = send;
+$("d-cancel").onclick = () => $("dialog").close();
+update();
+</script>
+</body>
+</html>
