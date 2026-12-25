@@ -1097,6 +1097,35 @@ static void status_poll(void)
                                                          t, 0, 0, &st));
 }
 
+/** True if the latest NAV-PVT reports a valid solution (gnssFixOK; in fixed base mode: time solution). Without one the
+ *  receiver has no usable satellites and sends no RTCM. */
+static bool sat_fix_ok(void) { return s_rx.pvt_ok && s_rx.pvt[20] != 0 && (s_rx.pvt[21] & 0x01); }
+
+/** Wait until the receiver has a satellite solution (cold start, bad reception). It is alive and configured, so it is
+ *  left alone: a reset would only restart its satellite search. No time limit. False: receiver silent or remote command. */
+static bool wait_sat(void)
+{
+    if (sat_fix_ok()) return true;
+    const char *prev = s_state;
+    int64_t t0 = now_ms(), last_log = t0;
+    s_state = "WAIT-SAT";
+    s_rx.pvt_ms = t0;
+    ESP_LOGW(TAG, "no satellite solution yet (numSV=%u): waiting, no receiver reset", s_rx.pvt_ok ? s_rx.pvt[23] : 0);
+    while (!sat_fix_ok()) {
+        pump(20);
+        int64_t now = now_ms();
+        if (s_restart) { snprintf(s_reason, sizeof(s_reason), "stopped by remote command"); return false; }
+        if (now - s_rx.pvt_ms > RB_SILENCE_MS) { snprintf(s_reason, sizeof(s_reason), "no NAV-PVT for 5 s while waiting for satellites"); return false; }
+        if (now - last_log >= 30000) {
+            last_log = now;
+            ESP_LOGI(TAG, "waiting for satellites: %lld s, numSV=%u", (long long)((now - t0) / 1000), s_rx.pvt[23]);
+        }
+    }
+    ESP_LOGI(TAG, "satellite solution after %lld ms, numSV=%u", (long long)(now_ms() - t0), s_rx.pvt[23]);
+    s_state = prev;
+    return true;
+}
+
 /** Verify the fixed mode just written (s_fix_keys): VALGET read-back, NAV-SVIN active=0, RTCM 1005 equal to s_fix_xyz (+-1 x 0.1 mm). */
 static bool verify_fixed(void)
 {
@@ -1107,6 +1136,10 @@ static bool verify_fixed(void)
     bool svin_off = false;
     int64_t t0 = now_ms();
     while (now_ms() - t0 < RB_PHASE_TIMEOUT_MS) {
+        if (!sat_fix_ok()) {   /* the time limit counts only while the receiver could send 1005 */
+            if (!wait_sat()) return false;
+            t0 = now_ms();
+        }
         pump(20);
         if (s_rx.svin_seq != svin_seen) {
             svin_seen = s_rx.svin_seq;

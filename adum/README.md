@@ -45,6 +45,14 @@ Id = MAVLink system id, `id` in `nodes.toml`, stored in the node NVS (`adum_id`)
 Add a robot: new `[nodes.robot2]` with its own `usb_serial` and `id = 102`, flash; select it with `gnss_tunnel.py --rover robot2`,
 `walk_log.py --robot robot2`. Every node reports every 2 s how it receives every other node (`LK` lines, component `adum_node`).
 
+## Base start-up time
+No fixed delay: the base is configured ~3 s after boot and goes to `READY` (RTCM on) as soon as the X20P has a satellite solution.
+Until then `adum_ctl.py status` shows `WAIT-SAT` (receiver OK, no RTCM, no receiver reset, no time limit).
+- ESP restart with the X20P still powered and tracking: no satellite wait.
+- X20P power cycle: it must find satellites again. Measured indoors 2026-12-25: `READY` ~47 s after base boot. Outdoors not measured;
+  expected shorter, but not zero.
+- `WAIT-SAT` for more than ~2 min: check antenna, cable, sky view.
+
 ## Remote control (`adum/tools/adum_ctl.py`, through the dongle)
 ```sh
 uv run adum/tools/adum_ctl.py links                  # RSSI + loss, every receiver x sender
