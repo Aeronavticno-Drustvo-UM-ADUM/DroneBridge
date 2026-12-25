@@ -10,4 +10,13 @@ menu "ADUM node id and link reports"
         range 500 60000
         depends on ADUM_NODE
 
+    config ADUM_NODE_RATE_KBPS
+        int "ESP-NOW radio speed used for the airtime calculation [kbit/s]"
+        default 1000
+        range 250 54000
+        depends on ADUM_NODE
+        help
+            1000 = ESP-NOW default (802.11b, long preamble), 500 / 250 = Espressif LR. This does NOT set the radio speed: change
+            it together with the radio speed on all nodes. The ESP32-C3 cannot tell the speed of received LR frames.
+
 endmenu

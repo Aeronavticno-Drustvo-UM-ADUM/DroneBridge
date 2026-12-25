@@ -47,7 +47,9 @@ FORMAT_VERSION = 1
 GOOD_DBHZ, WEAK_DBHZ = 35, 25                                # same limits as rover_ant_check.py
 WINDOW_S = 10.0                                              # live statistics cover this time
 STALE_S = 5.0                                                # no new epoch for longer = values are old
+HOLD_S = 30.0                                                # the page keeps the last satellites this long, marked with their age
 POLL_S, RF_POLL_S = 1.0, 5.0
+RETRY_S, POLL_TRIES = 0.33, 3                                # signal list damaged by radio loss: ask again, tries per POLL_S
 PACE_S = 0.005                                               # pause after each 70 B tunnel request (as gnss_tunnel.py)
 CMD_GAP_S = 1.5                                              # UM626N answers 1-3 s late: spacing of its commands
 CHECK_S = 10.0                                               # UM626N: interval of the check that every sentence arrives at 1 Hz
@@ -76,6 +78,7 @@ UM_ANT = {"0,0": "OK", "0,1": "SHORT", "1,0": "OPEN or passive antenna", "1,1": 
 HEALTH = {0: "unknown", 1: "healthy", 2: "unhealthy"}
 
 # UM626N: CFGMSG class,id of the wanted sentences; rate 10 = every 10th epoch of its 10 Hz solution = 1 Hz (UM626N_reference.md section 4.3, 10)
+UM_UBX = {"UBX 01-07"}                                       # the only UBX message a UM626N sends
 UM_WANTED = {"GGA": "0,0", "GST": "0,7", "GSA": "0,2", "GSV": "0,3", "ANTSTAT": "3,1"}
 UM_RATE = 10
 UM_SETUP = ["CFGMSG,0,1,0", "CFGMSG,0,4,0", *(f"CFGMSG,{i},{UM_RATE}" for i in UM_WANTED.values()), "CFGPRT,1,h0,115200,,h83"]
@@ -589,6 +592,7 @@ class Receiver(threading.Thread):
         self.brand = ""                                      # "u-blox" / "UM626N"
         self.text, self.antenna, self.rf = "opening the tunnel", "", []
         self.window: deque = deque()                         # (time, epoch) of the last WINDOW_S
+        self.latest: tuple | None = None                     # (time, epoch) of the last epoch
         self.arrivals: deque = deque()                       # epoch times of the last 30 s
         self.epochs, self.ready, self.first = 0, None, None  # ready = set-up finished, first = time of the first epoch
         self.last_reply = self.last_data = self.last_tx = -math.inf
@@ -667,6 +671,7 @@ class Receiver(threading.Thread):
         now = time.monotonic()
         with self.lock:
             self.window.append((now, e))
+            self.latest = (now, e)
             self.arrivals.append(now)
             self.first = self.first or now
             self.trim(now)
@@ -729,7 +734,8 @@ class Receiver(threading.Thread):
     def identify(self) -> bool:
         """Find out the receiver type; True when known."""
         self.tx()
-        self.say("identifying the receiver")
+        if self.text == "opening the tunnel":                # keep the reason on screen while trying again
+            self.say("identifying the receiver")
         for _ in range(4):
             self.tx(ubx(0x0A, 0x04))
             self.pump(1.5, lambda: "model" in self.ubx.info)
@@ -745,8 +751,9 @@ class Receiver(threading.Thread):
             self.say("no answer from the node through the tunnel, trying again")
         elif now - self.last_data > 6:
             self.say("the receiver sends nothing (power, cable?), trying again")
-        elif not self.is_robot:
-            self.say("receiver does not answer the identification, trying again")
+        elif not self.is_robot or any(k.startswith("UBX") and k not in UM_UBX for k in self.kinds):
+            # u-blox by its messages: never send it UM626N commands
+            self.say("a u-blox receiver sends data but answers no request, trying again (is the wire from the ESP to its RX connected?)")
         else:
             self.brand = "UM626N"
             return True
@@ -774,7 +781,8 @@ class Receiver(threading.Thread):
         elif now - self.last_data > STALE_S:
             self.say("the receiver sends nothing")
         elif self.ready and now - self.ready > 2 * STALE_S:
-            self.say("receiver data arrives, but no satellite data")
+            self.say("satellite lists arrive incomplete (radio packets lost), asking again" if self.stream.bad
+                     else "receiver data arrives, but no satellite data")
 
     def run_ubx(self) -> None:
         """u-blox: poll until the end."""
@@ -791,6 +799,12 @@ class Receiver(threading.Thread):
                 next_rf = now + RF_POLL_S
             self.tx(polls)
             next_poll = max(next_poll + POLL_S, now)
+            before = self.epochs
+            for _ in range(POLL_TRIES - 1):
+                self.pump(min(RETRY_S, next_poll - time.monotonic()), lambda: self.epochs > before)
+                if self.epochs > before or self.halt.is_set():
+                    break
+                self.tx(ubx(0x01, 0x43))
             self.pump(next_poll - time.monotonic())
             self.identified(self.ubx.info)
             self.watch()
@@ -851,13 +865,19 @@ class Receiver(threading.Thread):
         """Everything the page shows of this receiver."""
         epochs, now = self.epochs_now(), time.monotonic()
         with self.lock:
-            text, antenna, rf, arrived = self.text, self.antenna, list(self.rf), len(self.arrivals)
+            text, antenna, rf, arrived, latest = self.text, self.antenna, list(self.rf), len(self.arrivals), self.latest
+        age = now - latest[0] if latest else None
+        held = not epochs and age is not None and age <= HOLD_S
+        if held:
+            epochs = [latest[1]]
         expected = min(30.0, now - self.first) / POLL_S if self.first else 0
         received = min(100.0, 100 * arrived / expected) if expected >= 5 else 100.0
         level, sentence = verdict(epochs, antenna, self.is_robot, received) if epochs else ("", text)
+        if held:
+            level, sentence = "warn", f"OLD DATA: satellites from {age:.0f} s ago, no complete list since ({text})"
         last = epochs[-1] if epochs else {}
         return {"id": self.id, "name": self.meta["name"], "type": self.meta["type"], "model": self.meta.get("model", ""),
-                "antenna_name": self.meta["antenna"], "state": text, "level": level, "verdict": sentence, "live": bool(epochs),
+                "antenna_name": self.meta["antenna"], "state": text, "level": level, "verdict": sentence, "live": bool(epochs), "held": held,
                 "antenna": antenna, "rf": rf, "received_pct": round(received), "bad_messages": self.stream.bad,
                 "solution": {k: last.get(k) for k in ("fix", "rtk", "sats_used", "h_acc_m", "v_acc_m", "pdop")},
                 "signals": signal_table(epochs), "sky": sky(epochs)}
@@ -1044,6 +1064,18 @@ class FakeReceivers:
         self.reply(rid, compid, out)
 
 
+class MuteUblox(FakeReceivers):
+    """Rover u-blox whose RX wire is not connected: sends its position messages, answers nothing."""
+
+    sent = b""
+
+    def send(self, rid: int, compid: int, flags: int, data: bytes) -> None:
+        """Record what the receiver would get; reply with its own output only."""
+        self.sent += data
+        if flags & FLAG_EXCLUSIVE:
+            self.reply(rid, compid, ubx(1, 7, bytes(92)) + ubx(1, 0x14, bytes(36)))
+
+
 def self_test() -> None:
     """Offline: stream splitting, both decoders, one complete run with files and summary."""
     import tempfile
@@ -1053,7 +1085,10 @@ def self_test() -> None:
     assert [m[:2] for m in got if m[0] != "rtcm"][-1] == ("nmea", "ANTSTAT"), got
     global CMD_GAP_S, RESTORE_WAIT_S
     keep, CMD_GAP_S, RESTORE_WAIT_S = (CMD_GAP_S, RESTORE_WAIT_S), 0.05, 1.5
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as tmp_mute:
+        mute, mute_start = MuteUblox(), time.monotonic()     # runs beside the main session to save time
+        mute_diag = mute.diag = Diagnostics(mute.send, Path(tmp_mute))
+        mute_diag.start({"receivers": [{"id": 102}]}, {102: {"name": "robot2", "type": "robot"}}, False)
         fake = FakeReceivers()
         diag = fake.diag = Diagnostics(fake.send, Path(tmp))
         nodes = {201: {"name": "base", "type": "base"}, 101: {"name": "robot", "type": "robot"}}
@@ -1081,6 +1116,18 @@ def self_test() -> None:
         assert "C39" not in sat                              # its first sentence was lost: list dropped
         rows = {(r["sat"], r["signal"]): r["cn0"] for r in snap["common"]["rows"]}
         assert rows["G18", "GPS L1"] == {"201": 50, "101": 46} and rows["G18", "GPS L5"] == {"201": 45, "101": 40}, rows
+        rec = diag.receivers[201]                            # short loss: last satellites stay, marked as old; long loss: gone
+        with rec.lock:
+            saved = rec.latest
+            rec.window.clear()
+            rec.latest = (time.monotonic() - 12, saved[1])
+            rec_epochs, rec.epochs_now = rec.epochs_now, lambda: []
+        old = rec.snapshot()
+        assert old["held"] and old["live"] and old["sky"] and "12 s ago" in old["verdict"], old
+        rec.latest = (time.monotonic() - HOLD_S - 1, saved[1])
+        gone = rec.snapshot()
+        assert not gone["live"] and not gone["sky"], gone
+        rec.epochs_now = rec_epochs
         said = diag.stop()
         assert "position output is back: robot" in said and "ERROR" not in said and fake.left == {101, 201} and fake.resets == 2, said
         folder = next(Path(tmp).iterdir())
@@ -1093,6 +1140,10 @@ def self_test() -> None:
             index = list(csv.DictReader((folder / f"raw_{rid}_index.csv").open()))
             assert sum(int(x["bytes"]) for x in index) == (folder / f"raw_{rid}.bin").stat().st_size > 0
         assert "antenna moved" in (folder / "events.csv").read_text() and "RA 1005" in (folder / "telemetry.csv").read_text()
+        time.sleep(max(0.0, 7.5 - (time.monotonic() - mute_start)))
+        text = mute_diag.receivers[102].text                 # must not be taken for a UM626N
+        said = mute_diag.stop()
+        assert "answers no request" in text and b"$" not in mute.sent and "output is back" not in said, (text, said)
     CMD_GAP_S, RESTORE_WAIT_S = keep
     print("self-test OK")
 

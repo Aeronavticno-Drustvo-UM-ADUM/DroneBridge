@@ -10,7 +10,8 @@ Usage: uv run adum/tools/adum_ctl.py links [--duration 5]              # RSSI + 
        uv run adum/tools/adum_ctl.py survey [--max-time 120] [--accuracy 5]   # new survey; ends at the accuracy or time limit
        uv run adum/tools/adum_ctl.py fix                               # use the stored position
        uv run adum/tools/adum_ctl.py fix-at LAT LON HEIGHT [--accuracy 0.1]   # deg, deg, ellipsoidal height [m]; stored
-       uv run adum/tools/adum_ctl.py profile f9p|um626n                # receiver config for the rover type; stored
+       uv run adum/tools/adum_ctl.py profile f9p|um626n|full           # receiver config for the rover type; stored
+       uv run adum/tools/adum_ctl.py restart [--yes]                   # restart the GNSS receiver of the base; asks first
 Options: --base <node> (default base, id from nodes.toml), --port <node|/dev/..> (default gnd), --wait <s> follow the base
 until READY after a command (default 60 s, survey: max time + 120 s; 0 = off).
 Owns the USB port: not together with gnss_tunnel.py / walk_log.py / robot_telem.py. Protocol: components/adum_rtk_base/adum_rtk_base.h
@@ -31,7 +32,7 @@ from usb_log import ROOT, node_id, node_names, resolve_port  # noqa: E402
 from telem_view import ANSI_RE, LiveView, base_words, duration, length, link_line, parse_bs, parse_lk  # noqa: E402
 
 CMD, COMPID = 31010, 220                                     # MAV_CMD_USER_1, Kconfig ADUM_GNSS_TUNNEL_BASE_COMPID
-ACT = {"survey": 1, "fix": 2, "fix-at": 3, "profile": 4}
+ACT = {"survey": 1, "fix": 2, "fix-at": 3, "profile": 4, "restart": 5}
 RESULT = {0: "accepted", 1: "temporarily rejected (GNSS tunnel active)", 2: "denied (value out of range or no stored position)",
           3: "unsupported", 4: "failed (storage)"}
 
@@ -153,6 +154,7 @@ def main() -> None:
     sp.add_parser("links").add_argument("--duration", type=float, default=5)
     sp.add_parser("status")
     sp.add_parser("fix")
+    sp.add_parser("restart").add_argument("--yes", action="store_true", help="do not ask")
     a = sp.add_parser("survey")
     a.add_argument("--max-time", type=float, default=0, help="[s], 0 = rtk_base.toml")
     a.add_argument("--accuracy", type=float, default=0, help="[m], 0 = rtk_base.toml")
@@ -163,6 +165,8 @@ def main() -> None:
     profiles = {k: v["id"] for k, v in tomllib.load((ROOT / "adum/nodes/rtk_base.toml").open("rb"))["profiles"].items()}
     sp.add_parser("profile").add_argument("name", choices=list(profiles))
     a = ap.parse_args()
+    if a.cmd == "restart" and not a.yes and input(f"Restart the GNSS receiver of {a.base}? Corrections pause. [y/N] ").strip().lower() not in ("y", "yes"):
+        sys.exit("not restarted")
     p = Port(a.port)
     if a.cmd == "links":
         sys.exit(links(p, a.duration))

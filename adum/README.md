@@ -38,7 +38,7 @@ Id = MAVLink system id, `id` in `nodes.toml`, stored in the node NVS (`adum_id`)
 | Id | Nodes |
 |---|---|
 | 1-99 | aircraft: no `id` entry, adopted from the autopilot heartbeat |
-| 101-149 | robots / rovers (`robot` = 101) |
+| 101-149 | robots / rovers (`robot` = 101, `robot2` = 102) |
 | 201-219 | bases (`base` = 201) |
 | 250 | PC dongle; 255 = ground software on the PC |
 
@@ -55,12 +55,33 @@ dongle) fail with "Device or resource busy" while it runs. Reconnects after the 
 Base controls (buttons on the base card, each with a confirmation): survey, stored position, known position, rover profile = the
 `adum_ctl.py` commands below, same limits and answers. Survey and known position replace the stored position. Commands and answers are also
 printed on the console.
+A card gets a **red outline** when the device is unusable: no contact, dongle unplugged, old values, receiver silent or not found, no position, no
+corrections sent (base) or arriving (robot), no autopilot heartbeat. Not for missing RTK or a single missing satellite system, and not for a
+device that was never heard since the monitor started.
+`Restart GPS` (base and every robot, yes/no question first) restarts the GNSS receiver, not the ESP: hot start, stored settings and position stay
+(`tools/gnss_restart.py`). Not offered for the airplane (its receiver belongs to the autopilot); refused while diagnostics runs.
+
+**Radio channel** (since 2026-12-25): all nodes share one channel, so base -> robot traffic counts as well. Every node reports every 2 s (`NU` line,
+`components/adum_node/adum_node.h`) the airtime of all ESP-NOW frames it sent and heard, its own share, the 0.1 s peak, how long its packets waited
+for a free channel, and packets dropped inside the node. 50 % = somebody is sending half of the time; 100 % cannot be reached in practice.
+- Shown value = highest measurement of any node, at least the sum of all senders. Warning from 30 %, red from 50 % (ASSUMPTION, tune with field data).
+- Frames of ordinary Wi-Fi are not in the percentage, only in the waiting time. `Collision risk` = two nodes that do not hear each other.
+- The calculation assumes the speed in `CONFIG_ADUM_NODE_RATE_KBPS` (1000 = ESP-NOW default). It does **not** set the radio speed: when changing to
+  LR (500 / 250) change both on all nodes; the preamble time of LR is an ASSUMPTION.
+- Broadcasts have no acknowledge and no repetition: a collided packet is lost even on a nearly empty channel.
+
+Problems the base reports (since 2026-12-25):
+- `Problem`: a correction type (position, GPS, Galileo, BeiDou) is missing for 20 s. The base reads its receiver settings back; if they are OK it
+  keeps sending the rest and does **not** restart.
+- `Set up again`: the base had to set up its receiver by itself, with count and reason. Only when the receiver was silent or sent no NAV-PVT for 5 s,
+  had lost its settings, or a set-up step failed; no usable corrections flow in these cases anyway.
 
 ### Diagnostics page (second tab, `adum/tools/gnss_diag.py`)
 Satellites of the base and all robots side by side: verdict, sky plot, C/N0 per signal, antenna and RF state, and the C/N0 difference for the
 same satellites (reference = base). For checking a rover and for comparing receivers and antennas. Uses the GNSS tunnel; corrections keep
 flowing, base commands are refused meanwhile. Start is refused while an airplane is armed.
 - u-blox (X20P, F9P): only polled, nothing changes in the receiver.
+- Without a new complete satellite list the last one stays for 30 s, dimmed and marked with its age.
 - **UM626N: position output (NAV-PVT) stops during the run** (NMEA output, RAM only; set-up about 20 s). Stop or Ctrl-C sends the chip reset
   `$RESET,1,h00` and checks that NAV-PVT returns (bench 2026-12-25: 0.7 s, position after a few seconds). If the page reports an error or the
   program was killed: power cycle the receiver. `$RESET,0,h00` restarts the tracking only and keeps the NMEA output.
@@ -103,8 +124,10 @@ uv run adum/tools/adum_ctl.py status                 # state, profile, position 
 uv run adum/tools/adum_ctl.py survey [--max-time 300 --accuracy 1]   # old position is replaced only when it succeeds
 uv run adum/tools/adum_ctl.py fix                    # back to the stored position (also stops a survey)
 uv run adum/tools/adum_ctl.py fix-at LAT LON HEIGHT  # known point: deg, deg, ellipsoidal height m; replaces the stored one
-uv run adum/tools/adum_ctl.py profile f9p|um626n     # X20P signals for the rover type
+uv run adum/tools/adum_ctl.py profile f9p|um626n|full# X20P signals for the rover type
 ```
+`restart` restarts the X20P (asks first, `--yes` skips). `BS` line: `x<P|G|E|C|R>` = missing corrections, `n<count><s|p|c|f>` = set-ups by itself.
+Profile `full` = both rover types at once (GPS L1/L2C/L5, Galileo E1/E5a, BeiDou B1I/B2a).
 Selections survive a base restart. Refused while a GNSS tunnel is open. Profiles: `[profiles.*]` in `nodes/rtk_base.toml`.
 
 ## RTK base station
@@ -116,7 +139,7 @@ Selections survive a base restart. Refused while a GNSS tunnel is open. Profiles
   Required after moving the base: no automatic distance check.
 
 ## GNSS UART tunnel (configure base X20P / robot UM626N from the PC)
-Variants `c3_base`, `c3_base_air` and `c3_rover` (code `components/adum_rtk_base/adum_gnss_tunnel.[ch]`, used by both, Kconfig `ADUM_GNSS_TUNNEL*`). The PC talks
+Variants `c3_base`, `c3_base_air`, `c3_rover`, `c3_rover_p01` (receiver pins TX 0 / RX 1, robot2) and `c6_rover` (ESP32-C6, receiver pins TX 19 / RX 20; code `components/adum_rtk_base/adum_gnss_tunnel.[ch]`, used by both, Kconfig `ADUM_GNSS_TUNNEL*`). The PC talks
 MAVLink SERIAL_CONTROL (126, device GPS1) to the dongle (`gnd`) USB port; `target_component` selects the receiver: 220 = base X20P
 (gnd -> ESP-NOW -> base), 221 = robot UM626N (gnd -> ESP-NOW -> robot). First request with flag EXCLUSIVE enters
 passthrough, a request without it or 30 s without requests leaves it (node UART baud restored). Meanwhile the base pauses

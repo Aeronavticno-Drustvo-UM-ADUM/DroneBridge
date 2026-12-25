@@ -34,7 +34,7 @@ from telem_view import LiveView, Screen, parse_line  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 STATUSTEXT, CRC_EXTRA = 253, 83
 PREFIXES = ("RV", "RP", "RA", "RL", "RT")
-NODE_PREFIXES = ("LK", "BS")                                # link reports (all nodes), base status: printed, not robot data
+NODE_PREFIXES = ("LK", "NU", "BS")                          # link and channel reports (all nodes), base status: printed, not robot data
 WARN_S = 5.0
 RADIO_LOG = RadioLog()
 BASE_TAG = re.compile(r"^[IWEDV] \(\d+\) rtk_base: ")

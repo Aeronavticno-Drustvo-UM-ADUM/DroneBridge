@@ -40,9 +40,13 @@ import serial
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from adum_ctl import ACT, CMD, COMPID, RESULT, command_payload, parse_ack  # noqa: E402
 from gnss_diag import Diagnostics  # noqa: E402
+from gnss_restart import Restart  # noqa: E402
+from gnss_restart import self_test as restart_test  # noqa: E402
 from gnss_tunnel import (DATA_MAX, DEV_GPS1, MSG_COMMAND_ACK, MSG_COMMAND_INT, MSG_SERIAL_CONTROL, MSG_STATUSTEXT, SC_FMT,  # noqa: E402
                          Packer, extract)
-from telem_view import ANSI_RE, NO_CONTACT_S, G, LiveView, R, Y, duration, rssi_words  # noqa: E402
+from telem_view import (  # noqa: E402
+    ANSI_RE, BUSY_BAD_PCT, BUSY_WARN_PCT, G, LiveView, NO_CONTACT_S, R, Y,
+    duration, rssi_words, usage_words)
 from usb_log import ROOT, _nodes, resolve_port  # noqa: E402
 
 PAGE = Path(__file__).with_name("adum_gui.html")
@@ -58,6 +62,10 @@ NODE_TYPES = {"airplane": range(1, 100), "robot": range(101, 150), "base": range
 TYPE_ORDER = ["gnd", "base", "robot", "airplane", "unknown"]
 STATUS_KIND = {"robot": "RV", "base": "BS"}                  # line that carries the main values of a node type
 LEVEL = {G: "ok", Y: "warn", R: "bad"}
+
+
+# rows that make a device unusable when they are red (level bad): red outline of its card
+FATAL_ROWS = ("USB", "Status", "State", "GNSS receiver", "Position", "Corrections", "Autopilot")
 
 
 def node_type(sysid: int) -> str:
@@ -127,6 +135,8 @@ class Monitor:
         self.ack_event = threading.Condition(self.lock)
         self.busy = threading.Lock()                         # one command at a time
         self.diag = Diagnostics(self.send_tunnel)
+        self.gps_restarted: dict[int, float] = {}            # sysid -> time of the last confirmed GPS restart from this page
+        self.restarting: Restart | None = None               # running restart of a robot receiver
 
     def set_port(self, ser) -> None:
         """Port for sending; None before it is closed (waits for a write in progress)."""
@@ -163,6 +173,32 @@ class Monitor:
         finally:
             self.busy.release()
 
+    def restart(self, req: dict) -> tuple[bool, str]:
+        """Restart the GNSS receiver of a base or robot (confirmed on the page). ValueError if refused."""
+        rid = req.get("id")
+        if type(rid) is not int or node_type(rid) not in ("base", "robot"):
+            raise ValueError(f"not a base or robot id: {rid}")
+        if self.diag.rec is not None:
+            raise ValueError("diagnostics is running, stop it first")
+        ok, text = self.command(rid, ACT["restart"], {}) if node_type(rid) == "base" else self.restart_robot(rid)
+        if ok:
+            with self.lock:
+                self.gps_restarted[rid] = time.monotonic()
+        return ok, text
+
+    def restart_robot(self, rid: int) -> tuple[bool, str]:
+        """Restart the receiver of a robot through its tunnel -> (confirmed by the receiver, answer in words)."""
+        if not self.busy.acquire(blocking=False):
+            return False, "not sent, another command is still running"
+        try:
+            self.restarting = Restart(rid, self.send_tunnel)
+            return self.restarting.run()
+        except OSError as e:
+            return False, f"sending failed: {e}"
+        finally:
+            self.restarting = None
+            self.busy.release()
+
     def set_usb(self, ok: bool, text: str) -> None:
         """State of the dongle USB port."""
         with self.lock:
@@ -177,6 +213,8 @@ class Monitor:
                 self.seen[sysid] = now
                 if msgid == MSG_SERIAL_CONTROL:
                     self.diag.on_tunnel(sysid, compid, payload)
+                    if self.restarting:
+                        self.restarting.feed(sysid, compid, payload)
                 elif msgid == MSG_STATUSTEXT:
                     self.diag.on_text(sysid, compid, payload)
                     pl = payload.ljust(54, b"\0")
@@ -243,11 +281,16 @@ class Monitor:
                     age = now - lines[STATUS_KIND[kind]][0]
                     values = self.view.base_lines(lines["BS"][1]) if kind == "base" else self.view.robot_lines(lines)
                     d["rows"] = [ansi_row(k, v) for k, v in values]
+                    if sysid in self.gps_restarted:
+                        d["rows"].append(row("GPS restarted", f"{duration(now - self.gps_restarted[sysid])} ago"))
                     if kind == "base":
                         d["profile"] = lines["BS"][1]["profile"]
                     if age > NO_CONTACT_S:
                         d["old"] = True
                         d["rows"].insert(0, row("Status", f"values are {duration(age)} old", "bad"))
+        in_run = self.diag.rec is not None and sysid in self.diag.receivers   # diagnostics stops the position of a UM626N on purpose
+        d["fatal"] = d["contact"] == "lost" or any(r["level"] == "bad" and r["label"] in FATAL_ROWS
+                                                   and not (in_run and r["label"] == "GNSS receiver") for r in d["rows"])
         return d
 
     def link_rows(self, names: dict, now: float) -> list[dict]:
@@ -266,8 +309,17 @@ class Monitor:
                         "level": level, "loss_pct": round(100 * lost / expected, 1) if rssi is not None and expected else None})
         return out
 
+    def network_card(self, now: float) -> dict:
+        """Channel use: number and level for the bar, rows as on the cards."""
+        d = self.view.network(now)
+        return {"busy_pct": round(d["busy_pct"], 1) if d else None, "peak_pct": round(min(100.0, d["peak_pct"]), 1) if d else None,
+                "level": LEVEL[usage_words(d["busy_pct"])[1]] if d else "", "limits_pct": [BUSY_WARN_PCT, BUSY_BAD_PCT],
+                "rows": [ansi_row(k, v) for k, v in self.view.network_rows(now)]}
+
     def diag_start(self, req: dict) -> str:
         """Start a diagnostics run on receivers that are in contact. ValueError with a message if refused."""
+        if self.restarting:
+            raise ValueError("a receiver is being restarted, try again in some seconds")
         now = time.monotonic()
         state = self.snapshot(now)
         nodes = {d["id"]: {"name": d["name"], "type": d["type"], "config": self.nodes.get(d["name"], {}), "status_at_start": d["rows"]}
@@ -280,6 +332,7 @@ class Monitor:
             found = sorted(self.devices(), key=lambda x: (TYPE_ORDER.index(node_type(x[0])), x[0]))
             return {"options": self.options, "diag_running": self.diag.rec is not None, "armed": any(a and now - t <= NO_CONTACT_S for t, a in self.armed.values()),
                     "devices": [self.device(i, name, cfg, now) for i, name, cfg in found],
+                    "network": self.network_card(now),
                     "links": self.link_rows({str(i): name for i, name, _c in found if i}, now)}
 
 
@@ -366,7 +419,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local_host() or self.headers.get("Origin") != f"http://{self.headers['Host']}" \
                 or self.headers.get("Content-Type") != "application/json":
             self.send_error(403)
-        elif self.path not in ("/api/command", "/api/diag/start", "/api/diag/stop", "/api/diag/note"):
+        elif self.path not in ("/api/command", "/api/restart", "/api/diag/start", "/api/diag/stop", "/api/diag/note"):
             self.send_error(404)
         elif not size.isdecimal() or int(size) > BODY_MAX:
             self.send_error(413)
@@ -384,6 +437,8 @@ class Handler(BaseHTTPRequestHandler):
     def act(self, req: dict) -> tuple[bool, str]:
         """Carry out one checked request -> (done, answer in words). ValueError = refused."""
         mon = self.monitor
+        if self.path == "/api/restart":
+            return mon.restart(req)
         if self.path == "/api/diag/start":
             return True, mon.diag_start(req)
         if self.path == "/api/diag/stop":
@@ -452,7 +507,16 @@ def test_commands() -> None:
         except ValueError:
             continue
         raise AssertionError(f"accepted: {req}")
+    assert mon.restart({"id": 201}) == (True, "accepted") and struct.unpack_from("<f", port.got[-1])[0] == ACT["restart"]
+    assert 201 in mon.gps_restarted
+    for rid in (250, 7, "201", None):
+        try:
+            mon.restart({"id": rid})
+        except ValueError:
+            continue
+        raise AssertionError(f"restart accepted: {rid}")
     mon.set_port(None)
+    assert mon.restart({"id": 101}) == (False, "sending failed: dongle not connected") and 101 not in mon.gps_restarted
     assert mon.command(201, ACT["fix"], {}) == (False, "sending failed: dongle not connected")
 
 
@@ -479,6 +543,7 @@ def self_test() -> None:
     assert [(d["type"], d["id"]) for d in c.values()] == [("gnd", 250), ("base", 201), ("robot", 101), ("robot", 102), ("airplane", 7)]
     assert {"label": "RTK", "text": "RTK FIXED (cm accuracy)", "level": "ok"} in c["robot"]["rows"], c["robot"]
     assert {"label": "RTK", "text": "RTK FLOAT (dm accuracy)", "level": "warn"} in c["robot 102"]["rows"]
+    assert [c[n]["fatal"] for n in ("gnd", "base", "robot", "robot 102", "aircraft")] == [True, False, False, True, False], c   # no USB; 102: no corrections
     assert c["aircraft"]["rows"][1]["text"] == "ARMED" and c["base"]["rows"][0]["level"] == "ok"
     link = next(x for x in mon.snapshot(2)["links"] if (x["from"], x["to"]) == ("robot", "gnd"))
     assert (link["rssi_dbm"], link["loss_pct"], link["level"]) == (-86, 25.0, "warn"), link
@@ -487,10 +552,34 @@ def self_test() -> None:
     assert c["base"]["contact"] == "lost" and c["base"]["old"]
     assert c["robot"]["contact"] == "ok" and c["robot"]["old"] and "20 s old" in c["robot"]["rows"][0]["text"], c["robot"]
     assert links["base", "gnd"] == "nothing received"
+    assert c["base"]["fatal"] and c["robot"]["fatal"] and not c["aircraft"]["contact"] == "ok", c   # contact lost, old values
     assert "does not report" in {(x["from"], x["to"]): x["text"] for x in mon.snapshot(40)["links"]}["base", "gnd"]
     mon.feed(extract(bytearray(text_frame(101, "RV 3D FIX d1 sv21 h0.014 v0.020 p1.1 a42.0 0Hz")))[0], 50.0)
     assert cards(51)["robot"]["rows"][0]["text"].startswith("no new position for 42 s")
     assert "RTK" not in {r["label"] for r in cards(51)["robot"]["rows"]}
+    assert mon.snapshot(51)["network"]["busy_pct"] is None
+    mon.feed(extract(bytearray(b"".join([
+        text_frame(250, "NU u20.00 p44.0 t1.00 w0.4/2.0 d0/0 r1000"), text_frame(250, "LK 201:-45:0/20 101:-50:4/20"),
+        text_frame(101, "NU u12.50 p60.0 t21.00 w1.5/9.0 d3/0 r1000"), text_frame(101, "LK 250:-45:0/20"),
+        text_frame(201, "NU u5.00 p10.0 t10.00 w0.1/0.2 d0/0 r1000"), text_frame(201, "LK 250:-45:0/20")])))[0], 55.0)
+    net = mon.snapshot(56)["network"]
+    rows = {r["label"]: r["text"] for r in net["rows"]}
+    assert net["busy_pct"] == 32.0 and net["level"] == "warn" and net["peak_pct"] == 60.0, net   # sum of the senders > highest measurement
+    assert rows["Lost on the radio"].startswith("5.0 %") and "robot 3" in rows["Lost in a node"], rows
+    assert "robot and base" in rows["Collision risk"] and "gnd" not in rows["Collision risk"] and rows["Radio speed"] == "1 Mbit/s", rows
+    mon.feed(extract(bytearray(text_frame(201, "BS READY full a39.15 sv18 r6 xE n2c", 220) + text_frame(101, "RA 1005:0.4 1074:0.4 1094:>99 1124:0.5")
+                               + text_frame(102, "RA 1005:0.4 1074:9.0 1094:>99 1124:8.0")))[0], 60.0)
+    mon.gps_restarted[201] = 20.0
+    c = cards(61)
+    assert {"label": "GPS restarted", "text": "41 s ago", "level": ""} in c["base"]["rows"], c["base"]
+    assert (c["base"]["fatal"], c["robot 102"]["fatal"]) == (False, True), c   # Galileo missing is no fatal problem, no corrections is
+    rows = {r["label"]: r for r in c["base"]["rows"]}
+    assert "Galileo" in rows["Problem"]["text"] and rows["Problem"]["level"] == "warn" and rows["State"]["level"] == "ok", rows
+    assert rows["Set up again"]["text"].startswith("2x by itself") and "lost its settings" in rows["Set up again"]["text"], rows
+    robot, robot2 = ({r["label"]: r for r in c[n]["rows"]}["Corrections"] for n in ("robot", "robot 102"))
+    assert robot["text"] == "arriving, but none for Galileo" and robot["level"] == "warn", robot
+    assert robot2["text"].startswith("NOT ARRIVING, last ones 8 s") and robot2["level"] == "bad", robot2
+    restart_test()
     print("self-test OK")
 
 

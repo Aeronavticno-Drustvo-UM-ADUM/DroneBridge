@@ -1,0 +1,3 @@
+# c6_rover variant (on top of rtk_rover): ESP32-C6 robot board (node robot2). F9P RX on GPIO19, F9P TX on GPIO20.
+CONFIG_ADUM_RTK_ROVER_TX_PIN=19
+CONFIG_ADUM_RTK_ROVER_RX_PIN=20

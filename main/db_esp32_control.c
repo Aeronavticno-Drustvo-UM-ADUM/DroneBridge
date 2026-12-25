@@ -44,6 +44,7 @@
 #include "db_serial.h"
 #include "db_esp_now.h"
 #include "db_espnow_mavlink_parser.h"
+#include "adum_node.h"
 
 #define TAG "DB_CONTROL"
 
@@ -212,6 +213,9 @@ void db_send_to_all_espnow(uint8_t data[], const uint16_t *data_length) {
     evt.packet_type = DB_ESP_NOW_PACKET_TYPE_DATA;
     if (xQueueSend(db_espnow_send_queue, &evt, ESPNOW_MAXDELAY) != pdTRUE) {
         ESP_LOGW(TAG, "Send to db_espnow_send_queue queue fail");
+#ifdef CONFIG_ADUM_NODE
+        adum_node_on_drop(true);
+#endif
         free(evt.data);
     } else {
         // all good

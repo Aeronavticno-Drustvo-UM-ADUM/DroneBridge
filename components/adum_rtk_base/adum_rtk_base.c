@@ -47,6 +47,7 @@ static const char *TAG = "rtk_base";
 #define RB_UART UART_NUM_1
 #define RB_RX_RING 4096          /* UART driver RX ring [bytes] */
 #define RB_TASK_STACK 5120       /* task stack [bytes]; free minimum is logged with the stats */
+#define RB_RECHECK_IV 6          /* corrections still missing: read the receiver settings back every 6th interval */
 #define RB_FRAME_MAX 1200        /* largest frame the framer keeps (UBX/RTCM) [bytes] */
 #define RB_NMEA_MAX 120          /* longest NMEA sentence accepted [bytes] */
 #define RB_TX_PAYLOAD_MAX 480    /* VALSET payload limit per message [bytes] */
@@ -91,6 +92,15 @@ static const rtk_profile_t *s_prof_next = &RTK_PROFILES[RTK_PROFILE_DEFAULT];  /
 static const char *s_state = "START";   /* session state for the BS status line */
 static bool s_restart;        /* remote command: end the running session and start a new one */
 static bool s_survey_req;     /* survey even if a stored position exists; kept in NVS until a survey succeeded */
+static bool s_force_reset;    /* next session must start with CFG-RST: fallback after a d/e failure, or restart command */
+static uint8_t s_missing;     /* RB_MISS_*: correction types missing in 2 consecutive intervals; reported in the BS line */
+static uint32_t s_auto_n;     /* set-ups started without a command since boot (reported, never silent) */
+static char s_auto_why;       /* reason of the last one: s receiver silent, p no NAV-PVT, c settings lost, f set-up step failed */
+#define RB_MISS_POS 1         /* 1005 */
+#define RB_MISS_GPS 2         /* 107x */
+#define RB_MISS_GAL 4         /* 109x */
+#define RB_MISS_BDS 8         /* 112x */
+#define RB_MISS_GLO 16        /* 108x, 1230 */
 static uint32_t s_svin_max_s;       /* survey time limit [s] (set in rtk_base_task) */
 static uint32_t s_svin_acc_01mm = RTK_SVIN_ACC_LIMIT_01MM;   /* survey accuracy limit [0.1 mm] */
 
@@ -1057,6 +1067,11 @@ static uint8_t cmd_exec(const fmav_command_int_t *c)
             ESP_LOGI(TAG, "command: rover profile %s", p->name);
             break;
         }
+        case RB_ACT_RESTART:
+            s_force_reset = true;
+            s_auto_n = 0;
+            ESP_LOGI(TAG, "command: restart the GNSS receiver");
+            break;
         default: return MAV_RESULT_UNSUPPORTED;
     }
     s_restart = true;
@@ -1077,7 +1092,9 @@ static void cmd_poll(bool allow)
     out_frame(buf, n);
 }
 
-/** Every RB_STATUS_MS one STATUSTEXT "BS <state> <profile> a<accuracy m> sv<satellites> r<RTCM frames sent since the last line>". */
+/** Every RB_STATUS_MS one STATUSTEXT "BS <state> <profile> a<accuracy m> sv<satellites> r<RTCM frames sent since the last line>",
+ *  then only if there is something to report: " x<P|G|E|C|R..>" = missing corrections (position, GPS, Galileo, BeiDou, GLONASS),
+ *  " n<count><reason>" = set-ups started without a command (s_auto_n, s_auto_why). */
 static void status_poll(void)
 {
     static uint8_t buf[FASTMAVLINK_MSG_STATUSTEXT_FRAME_LEN_MAX];
@@ -1092,6 +1109,12 @@ static void status_poll(void)
     char t[51] = {0};
     snprintf(t, sizeof(t), "BS %s %s a%.2f sv%u r%lu", s_tun_hold ? "TUNNEL" : s_state, s_prof->name, acc / 1e4,
              s_rx.pvt_ok ? s_rx.pvt[23] : 0, (unsigned long)(s_fw_tot.frames - frames));
+    size_t l = strlen(t);
+    if (s_missing) {
+        l += snprintf(t + l, sizeof(t) - l, " x");
+        for (int i = 0; i < 5 && l + 1 < sizeof(t); i++) if (s_missing >> i & 1) t[l++] = "PGECR"[i];
+    }
+    if (s_auto_n && l < sizeof(t)) snprintf(t + l, sizeof(t) - l, " n%lu%c", (unsigned long)(s_auto_n > 999 ? 999 : s_auto_n), s_auto_why);
     frames = s_fw_tot.frames;
     out_frame(buf, fmav_msg_statustext_pack_to_frame_buf(buf, db_get_mav_sys_id(), CONFIG_ADUM_GNSS_TUNNEL_BASE_COMPID, MAV_SEVERITY_INFO,
                                                          t, 0, 0, &st));
@@ -1295,12 +1318,22 @@ static void log_stats(uint32_t ms)
     memset(&s_iv, 0, sizeof(s_iv));
 }
 
-/** Check the RTCM counts of the interval that just ended against the table (types with rate > 0). Return number of bad types. */
-static int check_rtcm_interval(uint32_t ms)
+/** RB_MISS_* bit of an RTCM message type. */
+static uint8_t miss_bit(uint32_t type)
+{
+    if (type == 1005 || type == 1006) return RB_MISS_POS;
+    if (type >= 1071 && type <= 1077) return RB_MISS_GPS;
+    if (type >= 1091 && type <= 1097) return RB_MISS_GAL;
+    if (type >= 1121 && type <= 1127) return RB_MISS_BDS;
+    return RB_MISS_GLO;
+}
+
+/** Check the RTCM counts of the interval that just ended against the table (types with rate > 0). Return RB_MISS_* of the bad types. */
+static uint8_t check_rtcm_interval(uint32_t ms)
 {
     const uint32_t epoch_ms = table_value("CFG_RATE_MEAS", 1000) * table_value("CFG_RATE_NAV", 1);
     static const char pfx[] = "CFG_MSGOUT_RTCM_3X_TYPE";
-    int bad = 0;
+    uint8_t bad = 0;
     for (size_t i = 0; i < s_prof->n; i++) {
         const rtk_cfg_key_t *k = &s_prof->keys[i];
         if (k->value == 0 || strncmp(k->name, pfx, sizeof(pfx) - 1) != 0) continue;
@@ -1310,38 +1343,68 @@ static int check_rtcm_interval(uint32_t ms)
         if ((uint64_t)cnt * 10u * epoch_ms * k->value < (uint64_t)8u * ms) {
             ESP_LOGW(TAG, "RTCM %lu: %lu frames in %lu ms (expected >= %lu)", (unsigned long)type, (unsigned long)cnt, (unsigned long)ms,
                      (unsigned long)((uint64_t)8u * ms / (10u * epoch_ms * k->value)));
-            bad++;
+            bad |= miss_bit(type);
         }
     }
     return bad;
 }
 
-/** Monitor the stream with periodic stats and RTCM checks; return when the receiver seems reset or 2 bad intervals in a row. */
+/** Read back profile and fixed position while corrections keep flowing. True only if two read-backs in a row differ or stay
+ *  unanswered (one lost reply is not enough to interrupt the corrections). */
+static bool settings_lost(void)
+{
+    for (int i = 0; i < 2; i++) {
+        if (step_verify_cfg_quiet() && verify_keys(s_fix_keys, 9) == 0) return false;
+        if (s_restart) return false;
+    }
+    return true;
+}
+
+/** A new set-up starts without a command: count it for the BS line. */
+static void auto_setup(char why)
+{
+    s_auto_n++;
+    s_auto_why = why;
+}
+
+/** Monitor the stream with periodic stats and RTCM checks. Missing correction types (usually satellites that are not received)
+ *  are only reported: a new set-up would interrupt the others and not bring them back. Returns, for a new set-up, only when
+ *  the receiver is silent, was reset or lost its settings (auto_setup() reports it) or on a remote command. */
 static void run_monitor(void)
 {
     int64_t t0 = now_ms(), last_stats = t0;
     int bad_iv = 0;
+    uint8_t bad_prev = 0;
     s_rx.pvt_ms = t0; s_rx.rx_ms = t0;
     memset(&s_iv, 0, sizeof(s_iv));
     for (;;) {
         pump(100);
         if (s_restart) { ESP_LOGI(TAG, "remote command: restarting sequence"); return; }
         int64_t now = now_ms();
-        if (now - s_rx.rx_ms > RB_SILENCE_MS) { ESP_LOGW(TAG, "no bytes from the receiver for 5 s: restarting sequence"); return; }
-        if (now - s_rx.pvt_ms > RB_SILENCE_MS) { ESP_LOGW(TAG, "bytes arrive but no NAV-PVT for 5 s (receiver reset?): restarting sequence"); return; }
+        if (now - s_rx.rx_ms > RB_SILENCE_MS) { ESP_LOGW(TAG, "no bytes from the receiver for 5 s: restarting sequence"); auto_setup('s'); return; }
+        if (now - s_rx.pvt_ms > RB_SILENCE_MS) { ESP_LOGW(TAG, "bytes arrive but no NAV-PVT for 5 s (receiver reset?): restarting sequence"); auto_setup('p'); return; }
         if (now - last_stats >= CONFIG_ADUM_RTK_BASE_STATS_S * 1000) {
             uint32_t ms = (uint32_t)(now - last_stats);
-            int bad = check_rtcm_interval(ms);
+            uint8_t bad = check_rtcm_interval(ms);
             if (s_rx.pvt_ok && s_rx.pvt[20] != 5) ESP_LOGW(TAG, "NAV-PVT fixType=%u, expected 5 (time only) in fixed base mode", s_rx.pvt[20]);
             log_stats(ms);
             last_stats = now;
             bad_iv = bad ? bad_iv + 1 : 0;
-            if (bad_iv >= 2) { ESP_LOGE(TAG, "monitor FAIL (RTCM output low in 2 consecutive intervals): restarting sequence"); return; }
+            s_missing = bad & bad_prev;
+            bad_prev = bad;
+            if (bad_iv >= 2 && (bad_iv - 2) % RB_RECHECK_IV == 0) {
+                if (settings_lost()) {
+                    ESP_LOGE(TAG, "corrections missing and receiver settings lost: new set-up");
+                    auto_setup('c');
+                    return;
+                }
+                if (s_restart) continue;
+                ESP_LOGW(TAG, "corrections missing (mask 0x%02x), receiver settings OK: reported, no restart", s_missing);
+            }
         }
     }
 }
 
-static bool s_force_reset;    /* next session must start with CFG-RST (fallback after a d/e failure) */
 static unsigned s_fails;      /* consecutive failed sessions */
 
 static int64_t s_kick_ms;     /* TEST: time of the last receiver baud kick, 0 = none pending */
@@ -1368,6 +1431,7 @@ static void run_session(void)
     int64_t t_sess = now_ms(), t;
     s_ready = false;
     s_restart = false;
+    s_missing = 0;
     s_prof = s_prof_next;
     s_state = "SEARCH";
     uart_flush_input(RB_UART);
@@ -1379,7 +1443,7 @@ static void run_session(void)
     ESP_LOGI(TAG, "rover profile %s", s_prof->name);
     bool need_cfg = true;
     if (s_force_reset || s_fails >= 2) {
-        ESP_LOGW(TAG, "path: reset fallback (%s)", s_force_reset ? "d/e failed before" : "2nd failed session");
+        ESP_LOGW(TAG, "path: receiver reset (%s)", s_force_reset ? "restart command, or d/e failed before" : "2nd failed session");
         s_force_reset = false;
         t = now_ms(); if (!step_result("b", step_reset(), t)) return;
         s_err_ubx = s_err_rtcm = s_err_nmea = s_err_len = 0;   /* count errors from the reset on */
@@ -1454,6 +1518,7 @@ static void rtk_base_task(void *arg)
         run_session();
         if (s_restart) { s_fails = 0; continue; }
         s_state = "WAIT";
+        if (!s_ready) auto_setup('f');
         s_fails = s_ready ? 1 : s_fails + 1; fails = s_fails;
         uint32_t d = backoff_s[fails - 1 < 3 ? fails - 1 : 3];
         ESP_LOGW(TAG, "session ended, retry from step a in %lu s", (unsigned long)d);

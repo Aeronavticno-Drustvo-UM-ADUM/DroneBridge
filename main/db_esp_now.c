@@ -219,8 +219,14 @@ bool db_espnow_encrypt_auth_send(db_esp_now_packet_t *db_esp_now_packet, const u
     // const uint8_t payload_length = db_esp_now_packet->db_esp_now_packet_protected_data.payload_length_decrypted;
     ret = db_encrypt_payload(db_esp_now_packet, db_esp_now_packet->db_esp_now_packet_protected_data.payload_length_decrypted + 1);
     if (ret == 0) {
+#ifdef CONFIG_ADUM_NODE
+        adum_node_on_tx(db_esp_now_packet_header_len + DB_ESPNOW_AES_TAG_LEN + payload_length + 1);
+#endif
         err = esp_now_send(BROADCAST_MAC, (const uint8_t *) db_esp_now_packet, (db_esp_now_packet_header_len + DB_ESPNOW_AES_TAG_LEN + payload_length + 1));
         if (err != ESP_OK) {
+#ifdef CONFIG_ADUM_NODE
+            adum_node_on_tx_done(false);
+#endif
             ESP_LOGE(TAG, "Error (%s) sending ESP-NOW data - size %i !", esp_err_to_name(err), (db_esp_now_packet_header_len + DB_ESPNOW_AES_TAG_LEN + payload_length + 1));
             return false;
         } else {
@@ -391,6 +397,9 @@ void db_espnow_process_rcv_data(uint8_t *data, uint16_t data_len, uint8_t *src_a
             db_uart_evt.origin = origin;
             if (xQueueSend(db_uart_write_queue, &db_uart_evt, ESPNOW_MAXDELAY) != pdTRUE) {
                 ESP_LOGW(TAG, "Send to db_uart_write_queue failed");
+#ifdef CONFIG_ADUM_NODE
+                adum_node_on_drop(false);
+#endif
                 free(db_uart_evt.data);
             } else {
                 // all good
@@ -454,6 +463,9 @@ static void db_espnow_send_callback(const uint8_t *mac_addr, esp_now_send_status
 
     db_espnow_event_t evt;
     db_espnow_event_send_cb_t *send_cb = &evt.info.send_cb;
+#ifdef CONFIG_ADUM_NODE
+    adum_node_on_tx_done(status == ESP_NOW_SEND_SUCCESS);
+#endif
 
     evt.id = DB_ESPNOW_SEND_CB;
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
@@ -481,6 +493,9 @@ static void db_espnow_receive_callback(const esp_now_recv_info_t *recv_info, con
         ESP_LOGE(TAG, "Receive callback arg error");
         return;
     }
+#ifdef CONFIG_ADUM_NODE
+    adum_node_on_air_rx(len);   // every ESP-NOW frame occupies the channel, also those that are ignored below
+#endif
     uint8_t *src_addr = recv_info->src_addr;
     uint8_t *des_addr = recv_info->des_addr;
     if (src_addr == NULL || des_addr == NULL) {
@@ -660,6 +675,9 @@ bool db_espnow_schedule_internal_telemetry_packet() {
     evt.packet_type = DB_ESP_NOW_PACKET_TYPE_INTERNAL_TELEMETRY;
     if (xQueueSend(db_espnow_send_queue, &evt, ESPNOW_MAXDELAY) != pdTRUE) {
         ESP_LOGW(TAG, "Send to db_espnow_send_queue queue fail");
+#ifdef CONFIG_ADUM_NODE
+        adum_node_on_drop(true);
+#endif
         free(evt.data);
         return false;
     } else {

@@ -12,7 +12,7 @@ RTK base (node "base"): the surveyed position is stored in the ESP NVS (namespac
   python3 adum/tools/flash_node.py base --resurvey    # = --nvs-only: rewrites the NVS image, erases the stored position -> new survey at next boot
 A moved base is NOT detected automatically: run --resurvey after moving it.
 
-Variants (nodes.toml `variant`): c3_usb, c3_uart, c3_base, c3_base_air, c3_rover (firmware from adum/build/<variant>).
+Variants (nodes.toml `variant`): c3_usb, c3_uart, c3_base, c3_base_air, c3_rover, c3_rover_p01, c6_rover (firmware from adum/build/<variant>).
 The board is found by its USB serial number (/dev/serial/by-id). Boards running the c3_usb variant keep
 USB-Serial/JTAG active, so esptool can reset them into the bootloader without the BOOT button.
 """
@@ -31,6 +31,7 @@ ADUM = ROOT / "adum"
 IMAGE = "adum-idf:5.4.4"
 NVS_OFFSET = 0x9000   # partitions.csv
 NVS_SIZE = 0x6000     # partitions.csv
+CHIPS = {"c3": "esp32c3", "c6": "esp32c6"}   # variant prefix -> esptool chip; esptool refuses a board with another chip
 
 
 def load_secret() -> str:
@@ -106,7 +107,7 @@ def main() -> None:
     usb_serial, variant = node.pop("usb_serial"), node.pop("variant")
     variant = a.variant or variant
     port = find_port(usb_serial) if not a.dry_run else f"<{usb_serial}>"
-    esptool = ["esptool", "--chip", "esp32c3", "--port", port, "-b", str(a.baud)]
+    esptool = ["esptool", "--chip", CHIPS[variant.split("_")[0]], "--port", port, "-b", str(a.baud)]
 
     if a.reset:
         run(f"Restarting {a.node}", esptool + ["--before", "default-reset", "--after", "watchdog-reset", "chip-id"], a.dry_run, a.verbose)

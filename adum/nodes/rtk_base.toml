@@ -45,6 +45,7 @@ min_satellites = 3             # minimum satellites for a navigation solution
 # The switches that differ per rover are set in [profiles.*] at the end of this file and override the values here.
 #   f9p:    ZED-F9P (adum/tools/f9p_rover_cfg.py: GPS L1/L2C, GAL E1/E5b, BDS B1I/B2I): common GPS L1C/A+L2C, GAL E1, BDS B1I
 #   um626n: UM626N (GPS L1/L5, GAL E1/E5a, BDS B1I/B2a): all of them common
+#   full:   both rover types at the same time (f9p + um626n signals)
 # Tested 2026-12-20 (um626n/docs/UM626N_reference.md §13.10): with profile um626n the rover re-fixes in ~3 s,
 # GPS+BeiDou alone in 2.8 s (51 s with the X20P default plan, where BeiDou B1I is missing).
 #
@@ -166,5 +167,14 @@ beidou = {b2a = false}
 id = 2
 [profiles.um626n.constellations]
 gps = {l2c = false, l5 = true}
+galileo = {e5a = true}
+beidou = {b2a = true}
+
+# Mixed fleet: UM626N and ZED-F9P robots on one base. Union of the two profiles above; each rover ignores the signals it does not track.
+# GPS MSM4 with 3 signals gets longer than 180 B = 2 radio packets per frame.
+[profiles.full]
+id = 3
+[profiles.full.constellations]
+gps = {l2c = true, l5 = true}
 galileo = {e5a = true}
 beidou = {b2a = true}

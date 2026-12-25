@@ -70,6 +70,11 @@ svg.sky { display: block; width: 100%; max-width: 380px; margin: 10px auto 0; }
 .dot.hollow { background: none; }
 .card table { margin-top: 8px; }
 .sum td { font-weight: 600; }
+.usage { max-width: 760px; }
+.card.fatal { border-color: var(--bad); box-shadow: 0 0 0 2px var(--bad); }
+.usage .track { position: relative; height: 14px; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; margin: 4px 0 10px; }
+.usage .bar-fill { height: 100%; background: currentColor; min-width: 2px; }
+.usage .mark { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--dim); }
 #tip { position: fixed; z-index: 5; pointer-events: none; background: var(--card); border: 1px solid var(--dim); border-radius: 6px; padding: 6px 9px;
   font-size: 13px; white-space: pre-line; max-width: 260px; }
 fieldset { border: 1px solid var(--line); border-radius: 6px; margin: 10px 0; padding: 6px 12px; }
@@ -82,6 +87,8 @@ fieldset { border: 1px solid var(--line); border-radius: 6px; margin: 10px 0; pa
 <nav role="tablist"><button role="tab" id="tab-ops">Operation</button><button role="tab" id="tab-diag">Diagnostics</button></nav>
 <main id="ops">
 <div id="cards"></div>
+<h2>Radio channel, all devices together</h2>
+<section class="card usage" id="network"></section>
 <h2>Radio links</h2>
 <div class="table"><table>
 <thead><tr><th>Sender</th><th>Receiver</th><th>Signal</th><th class="num">RSSI [dBm]</th><th class="num">Loss [%]</th></tr></thead>
@@ -141,7 +148,11 @@ const COMMANDS = {
       ["height_m", "Ellipsoidal height [m]", "", -999, 9999], ["accuracy_m", "Accuracy [m]", 0.1, 0.0001, 100]]},
   profile: {button: "Rover profile", title: "Set the rover profile", send: "Set profile",
     text: PAUSE + "Choose the GNSS receiver of the robots. The setting is kept after a restart.", fields: () => []},
+  restart: {button: "Restart GPS", title: "Restart the GPS receiver", send: "Yes, restart", cancel: "No", robots: true,
+    text: "", fields: () => []},
 };
+const RESTART = {base: "The base sends no corrections until its receiver has found satellites again, so all robots can lose RTK. Stored position and settings stay.",
+  robot: "This robot has no position for some seconds and must find RTK again. Do not do this while it moves."};
 const cards = new Map();      // device key -> card parts; kept between updates so that buttons keep focus and clicks
 let state = null, pending = null;
 
@@ -160,9 +171,9 @@ function ask(base, action) {
     inputs.push(el("label", "", "Receiver", [s]));
   }
   pending = {base, action};
-  $("d-title").textContent = `${c.title}: ${base.name}`;
-  $("d-text").textContent = c.text;
-  $("d-send").textContent = c.send;
+  $("d-title").textContent = action === "restart" ? `${c.title} of ${base.name}?` : `${c.title}: ${base.name}`;
+  $("d-text").textContent = action === "restart" ? RESTART[base.type] : c.text;
+  $("d-send").textContent = c.send; $("d-cancel").textContent = c.cancel ?? "Cancel";
   $("d-fields").replaceChildren(...inputs);
   $("d-armed").hidden = !state.armed;
   $("dialog").showModal();
@@ -171,14 +182,14 @@ function ask(base, action) {
 /** Send the confirmed command and show the answer on the card. */
 async function send(event) {
   event.preventDefault();
-  const {base, action} = pending, req = {base: base.id, action};
+  const {base, action} = pending, restart = action === "restart", req = restart ? {id: base.id} : {base: base.id, action};
   for (const f of $("d-fields").querySelectorAll("input, select")) req[f.name] = f.type === "number" ? f.valueAsNumber : f.value;
   $("dialog").close();
   const show = (cls, text) => { base.result.className = "result " + cls; base.result.textContent = `${COMMANDS[action].button}: ${text}`; };
   base.busy = true; enable(base);
   show("dim", "sending");
   try {
-    const r = await fetch("/api/command", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(req)});
+    const r = await fetch(restart ? "/api/restart" : "/api/command", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(req)});
     if (!r.ok) throw new Error(`error ${r.status}`);
     const a = await r.json();
     show(a.ok ? "ok" : "bad", `${a.text} (${new Date().toLocaleTimeString("en-GB")})`);
@@ -188,17 +199,17 @@ async function send(event) {
   base.busy = false; enable(base);
 }
 
-/** Buttons work only while the base is in contact and no command is running. */
+/** Buttons work only while the device is in contact and no command is running. */
 function enable(c) { for (const b of c.buttons) b.disabled = c.busy || !c.contactOk; }
 
 /** Empty card of a device; fill() sets the values. */
 function newCard(d) {
-  const c = {id: d.id, name: d.name, busy: false, contact: el("div"), dl: el("dl"), result: el("div", "result"), buttons: []};
+  const c = {id: d.id, name: d.name, type: d.type, busy: false, contact: el("div"), dl: el("dl"), result: el("div", "result"), buttons: []};
   c.result.setAttribute("role", "status");
   const title = el("div", "", "", [el("div", "name", TYPES[d.type]), el("div", "dim", d.name + (d.id ? `, id ${d.id}` : ""))]);
   c.root = el("section", "", "", [el("div", "head", "", [title, c.contact]), c.dl]);
-  if (d.type === "base") {
-    c.buttons = Object.entries(COMMANDS).map(([action, cmd]) => {
+  if (d.type === "base" || d.type === "robot") {
+    c.buttons = Object.entries(COMMANDS).filter(([, cmd]) => d.type === "base" || cmd.robots).map(([action, cmd]) => {
       const b = el("button", "", cmd.button);
       b.type = "button"; b.onclick = () => ask(c, action);
       return b;
@@ -210,7 +221,7 @@ function newCard(d) {
 
 /** Update one card. */
 function fill(c, d) {
-  c.root.className = "card" + (d.old ? " old" : "");
+  c.root.className = "card" + (d.old ? " old" : "") + (d.fatal ? " fatal" : "");
   c.contact.className = CONTACT[d.contact]; c.contact.textContent = d.contact_text;
   c.dl.replaceChildren(...d.rows.flatMap(r => [el("dt", "", r.label), el("dd", r.level, r.text)]));
   c.contactOk = d.contact === "ok";
@@ -234,6 +245,21 @@ function link(l) {
     el("td", "num", l.rssi_dbm ?? "-"), el("td", "num", l.loss_pct ?? "-")]);
 }
 
+/** Channel use: bar with the warning limits, then the details. */
+function drawNetwork(n) {
+  const parts = [];
+  if (n.busy_pct != null) {
+    const fill = el("div", "bar-fill " + n.level), track = el("div", "track", "", [fill]);
+    fill.style.width = Math.min(100, n.busy_pct) + "%";
+    for (const m of n.limits_pct) { const e = el("div", "mark"); e.style.left = m + "%"; track.append(e); }
+    track.setAttribute("role", "meter"); track.setAttribute("aria-label", "Channel use in percent");
+    for (const [k, v] of [["min", 0], ["max", 100], ["now", n.busy_pct]]) track.setAttribute("aria-value" + k, v);
+    parts.push(track);
+  }
+  parts.push(el("dl", "", "", n.rows.flatMap(r => [el("dt", "", r.label), el("dd", r.level, r.text)])));
+  $("network").replaceChildren(...parts);
+}
+
 /** Fetch and draw the state once per second; without an answer the page is marked as stopped. */
 async function update() {
   try {
@@ -242,6 +268,7 @@ async function update() {
     const s = await r.json();
     state = s;
     drawCards(s.devices);
+    drawNetwork(s.network);
     $("links").replaceChildren(...(s.links.length ? s.links.map(link) : [el("tr", "", "", [el("td", "dim", "no reports yet")])]));
     $("state").className = "dim"; $("state").textContent = "updated " + new Date().toLocaleTimeString("en-GB");
     $("cards").style.opacity = $("links").style.opacity = "";
@@ -314,7 +341,9 @@ function receiverCard(r) {
     el("div", `verdict ${r.level}`, r.verdict), el("dl", "", "", rows.flatMap(([k, v, c]) => [el("dt", "", k), el("dd", c, String(v))]))]);
   if (!r.live) return card;
   const lost = r.sky.filter(s => s.elev == null && s.cn0[band]).map(s => `${s.name} ${Math.round(s.cn0[band])}`);
-  card.append(skyPlot(r), ...(lost.length ? [el("div", "dim", `Direction not known: ${lost.join(", ")}`)] : []),
+  const plot = skyPlot(r);
+  if (r.held) plot.style.opacity = 0.5;                      // last known satellites, age is in the verdict
+  card.append(plot, ...(lost.length ? [el("div", "dim", `Direction not known: ${lost.join(", ")}`)] : []),
     el("table", "", "", [el("thead", "", "", [el("tr", "", "", [el("th", "", "Signal"), el("th", "num", "Satellites"), el("th", "num", "C/N0 [dB-Hz]"), el("th", "num", "35 or more")])]),
       el("tbody", "", "", r.signals.map(x => el("tr", "", "", [el("td", "", x.signal), el("td", "num", String(x.sats)),
         el("td", "num " + level(x.median), fixed(x.median, 0)), el("td", "num", `${x.good_pct} %`)])))]));

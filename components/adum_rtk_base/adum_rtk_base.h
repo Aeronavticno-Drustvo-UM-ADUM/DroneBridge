@@ -33,6 +33,7 @@ enum {
     RB_ACT_FIX_AT = 3,       /* store and use a given position: x/y = lat/lon [1e-7 deg], z = ellipsoidal height [m],
                               * param2 = accuracy [m] */
     RB_ACT_PROFILE = 4,      /* receiver config for a rover type: param2 = profile id (rtk_base.toml [profiles.*]) */
+    RB_ACT_RESTART = 5,      /* restart the GNSS receiver (UBX-CFG-RST, hot start), then the normal set-up; stored settings stay */
 };
 
 /**

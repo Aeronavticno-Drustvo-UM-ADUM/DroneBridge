@@ -1,0 +1,3 @@
+# c3_rover_p01 variant (on top of rtk_rover): receiver RX on GPIO0, receiver TX on GPIO1 (measured 2026-12-25, node robot2).
+CONFIG_ADUM_RTK_ROVER_TX_PIN=0
+CONFIG_ADUM_RTK_ROVER_RX_PIN=1
